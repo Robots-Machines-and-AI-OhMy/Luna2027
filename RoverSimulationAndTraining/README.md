@@ -1,0 +1,108 @@
+# Rover simulation and training
+
+`Simulation` contains the simulator and `AIControllers` contains the controller
+code for training. Both use this uv project and its Python 3.12 environment.
+Run the commands below from `RoverSimulationAndTraining`.
+
+The rover uses Isaac Lab and Newton for simulation. CPU mode uses native MuJoCo
+and can run on a machine without a GPU. CUDA mode uses MuJoCo Warp. Both modes
+share the same CUDA-enabled PyTorch install on Windows and Linux and run without
+Isaac Sim. The commands below are for Windows x64 with
+[Git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/).
+
+## Set up once
+
+Install the Isaac Lab runtime files and software OpenGL for the CPU viewer.
+Initial setup needs internet access. Add `--headless` if you only need headless runs.
+
+```powershell
+uv run Simulation/setup.py
+```
+
+## Run on CPU
+
+```powershell
+uv run Simulation/runRover.py --device cpu
+```
+
+CPU mode opens the Newton viewer by default. For a short headless check, add
+`--viz none --steps 240`.
+
+## Run on an NVIDIA GPU
+
+Install a driver that supports CUDA 12.8 and check that `nvidia-smi` lists the
+GPU.
+
+```powershell
+uv run Simulation/runRover.py --device cuda
+```
+
+CUDA mode defaults to headless and uses the first visible GPU. The command
+prints the simulation device on startup. Use `--steps 0` or omit `--steps` to run
+until Ctrl+C. Headless mode keeps the camera and lidar active.
+
+## Run parallel rover worlds
+
+With `--device cuda`, set `--num-envs` to the number of independent rover worlds
+to simulate together.
+
+```powershell
+uv run Simulation/runRover.py --device cuda --num-envs 8 --steps 240
+```
+
+All rovers start at the same coordinates and share one static arena layout.
+Each world has its own rover physics and camera, and the lidar sees only the
+shared obstacles. CPU mode supports one world per process.
+
+## Use the visualizer
+
+Middle-drag to orbit, Shift + middle-drag to pan, and scroll to zoom.
+The camera selector switches to the rover's front camera. Close the window
+or press Ctrl+C to stop. The first run may take longer while kernels compile.
+
+## Launch a training backend
+
+Select `random` for `AIControllers/RandomController.py` or `mlp` for
+`AIControllers/MLPController.py`.
+
+```powershell
+uv run trainRover.py --backend random --device cpu --num-envs 1 --viz newton_gl
+uv run trainRover.py --backend mlp --device cuda --num-envs 8 --viz none
+```
+
+CPU supports one rover world per process. Use CUDA for multiple worlds.
+Choose `--viz newton_gl` for the viewer or `--viz none` for a headless run.
+
+These commands call the selected controller's `update()` method each simulation
+step. Add `--steps 240` for a bounded run. The current MLP controller reads
+sensor data and generates random commands.
+
+To launch your own training code, pass its module name to `trainRover.py`.
+For example, a module you add at `AIControllers/my_trainer.py` can expose a
+`train(sim, scene)` function.
+
+```powershell
+uv run trainRover.py --backend AIControllers.my_trainer --device cuda --num-envs 8 --viz none
+```
+
+Use `MODULE:FUNCTION` to select a function with a different name. Training
+defaults to headless. Pass `--viz newton_gl` to open the viewer. The entry point
+provides the initialized simulator and scene, including `scene["robot"]`,
+`scene["camera"]`, and `scene["lidar"]`. The backend owns the training loop,
+rewards, episode resets, and checkpointing.
+
+## Edit the simulation
+
+In `Simulation`, edit `manualController.py` for driving logic, `scene.py` for the
+robot and sensors, and `runRover.py` for the simulation loop. The controller returns
+forward speed (m/s) and yaw rate (rad/s). Camera and lidar tensors are available
+through `camera.data.output["rgb"].torch` and `lidar.data.ray_hits_w.torch`.
+
+The simulation loads `assets/lunabot_2627/lunabot_2627.usda`, converted from
+`buildRover/lunabot_2627.urdf` and the visual/collision meshes in `buildRover/meshes/`.
+If the USD is missing, the runner builds it automatically. After editing the URDF
+or meshes, rebuild it with the following command.
+
+```powershell
+uv run Simulation/buildRover/makeRover.py
+```
