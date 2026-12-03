@@ -22,7 +22,15 @@ def main():
         help="random, mlp, or MODULE[:FUNCTION] for a custom training backend.",
     )
     parser.add_argument("--steps", type=int, help="Stop a controller run after N steps. 0 runs until Ctrl+C.")
+    # Checkpoint flags apply to the trainable MLP controller.
+    parser.add_argument(
+        "--save", metavar="PATH",
+        help="Base path for new MLP checkpoints saved every 1,000 updates and on exit.",
+    )
+    parser.add_argument("--load", metavar="PATH", help="Resume MLP training from a checkpoint.")
     args = parser.parse_args()
+    if (args.save or args.load) and args.backend != "mlp":
+        parser.error("--save and --load require --backend mlp")
     validate_simulation_arguments(parser, args)
     controller_run = args.backend in CONTROLLER_MODULES
     if args.steps is not None:
@@ -48,7 +56,21 @@ def main():
         if not callable(entry):
             parser.error(f"{module_name!r} must provide a callable {function_name}")
         if controller_run:
-            run_simulator(sim, scene, args.steps or 0, realtime=args.viz == "newton_gl", controller=entry())
+            controller = entry(robot=scene["robot"])
+            # Restore the training state before starting a fresh simulation run.
+            if args.load:
+                controller.loadCheckpoint(args.load)
+            if args.save:
+                controller.checkpointPath = args.save
+
+            try:
+                run_simulator(sim, scene, args.steps or 0, realtime=args.viz == "newton_gl", controller=controller)
+            except KeyboardInterrupt:
+                if not args.save:
+                    raise
+            # Save the latest weights after a bounded run, viewer close, or Ctrl+C.
+            if args.save:
+                controller.saveCheckpoint(args.save)
         else:
             entry(sim, scene)
 

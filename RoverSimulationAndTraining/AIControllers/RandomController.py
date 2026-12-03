@@ -2,7 +2,7 @@ import random
 
 
 class RoverController:
-    def __init__(self):
+    def __init__(self, **kwargs):
         pass
 
     def update(self, robot, camera, lidar, dt):

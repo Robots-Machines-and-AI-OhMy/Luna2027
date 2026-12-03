@@ -27,6 +27,8 @@ ARENA_LENGTH = 5.00
 X_MIN, X_MAX = -ARENA_WIDTH / 2, ARENA_WIDTH / 2
 Y_MIN, Y_MAX = -ARENA_LENGTH / 2, ARENA_LENGTH / 2
 TERRAIN_USD = Path(__file__).resolve().parent / "arena_terrain.usda"
+TERRAIN_STEP = 0.06  # Grid spacing in meters.
+TERRAIN_NX, TERRAIN_NY = 168, 134
 
 # ---------------------------------------------------------------------------
 # Competition zones (coordinate-only: no colliders, no visible markers).
@@ -168,8 +170,8 @@ def _write_terrain_usd(path):
     The ground extends beyond the competition bounds so there is no physical
     cliff at the boundary. Collision uses local convex solids, not one arena-wide hull.
     """
-    step = 0.06  # terrain resolution in meters
-    nx, ny = 168, 134  # ~10.08 x 8.04 m, larger than competition arena
+    step = TERRAIN_STEP
+    nx, ny = TERRAIN_NX, TERRAIN_NY
     x0, y0 = -nx * step / 2, -ny * step / 2
     points = []
     for j in range(ny + 1):
@@ -376,6 +378,38 @@ def _boulder_cfgs():
 _LIDAR_MESHES = [f"/World/rock_{i}" for i in range(1, len(BOULDER_SPECS) + 1)] + ["/World/column"]
 
 
+def _platform_wall_cfgs():
+    """Keep rovers on the terrain with shared collision-only walls."""
+    width = TERRAIN_NX * TERRAIN_STEP
+    length = TERRAIN_NY * TERRAIN_STEP
+    thickness = 0.15
+    height = 0.65
+    z = height / 2 - 0.05  # Extend below the terrain surface.
+    x = (width - thickness) / 2
+    y = (length - thickness) / 2
+    x_wall = (thickness, length, height)
+    y_wall = (width - 2 * thickness, thickness, height)
+
+    walls = (
+        ("platform_wall_west", (-x, 0.0, z), x_wall),
+        ("platform_wall_east", (x, 0.0, z), x_wall),
+        ("platform_wall_south", (0.0, -y, z), y_wall),
+        ("platform_wall_north", (0.0, y, z), y_wall),
+    )
+    return {
+        name: AssetBaseCfg(
+            prim_path=f"/World/{name}",
+            spawn=sim_utils.CuboidCfg(
+                size=size,
+                visible=False,
+                collision_props=sim_utils.CollisionPropertiesCfg(),
+            ),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=position),
+        )
+        for name, position, size in walls
+    }
+
+
 @configclass
 class RoverSceneCfg(InteractiveSceneCfg):
     # Static arena assets stay outside {ENV_REGEX_NS} so Newton shares them across worlds.
@@ -413,7 +447,8 @@ class RoverSceneCfg(InteractiveSceneCfg):
         },
     )
 
-    # No physical arena walls. Boundaries are tracked by X_MIN/X_MAX/Y_MIN/Y_MAX.
+    # Collision walls follow the terrain edge beyond the competition bounds.
+    locals().update(_platform_wall_cfgs())
     # Randomized boulders (3-6, each one of 50 rock shapes): adds rock_1 ... rock_N as scene entities.
     locals().update(_boulder_cfgs())
 
