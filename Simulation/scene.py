@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 
-from _support import runtime as cpu_runtime  # Disable CUDA before any simulator imports.
 import isaaclab.sim as sim_utils
 from isaaclab_newton.renderers import NewtonWarpRendererCfg
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg

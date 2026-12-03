@@ -1,5 +1,6 @@
-"""Run once with `uv run setup.py` to install the CPU-only viewer."""
+"""Install Isaac Lab's runtime files and optionally the CPU viewer."""
 
+import argparse
 import hashlib
 from importlib.util import find_spec
 from pathlib import Path
@@ -11,7 +12,10 @@ from urllib.request import urlopen
 
 
 def main():
-    if sys.platform != "win32" or sys.maxsize <= 2**32:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headless", action="store_true", help="Skip the software OpenGL installation.")
+    args = parser.parse_args()
+    if not args.headless and (sys.platform != "win32" or sys.maxsize <= 2**32):
         raise SystemExit("The CPU viewer setup currently supports Windows x64.")
     # Source-built Isaac Lab wheels omit this runtime configuration.
     isaaclab = Path(find_spec("isaaclab").origin).parent
@@ -22,6 +26,9 @@ def main():
             data = response.read()
         experience.parent.mkdir(exist_ok=True)
         experience.write_bytes(data)
+    if args.headless:
+        print("Isaac Lab runtime files are ready.")
+        return
     mesa = Path(sys.prefix) / "mesa"
     if not (mesa / "x64" / "opengl32.dll").is_file():
         if not shutil.which("tar"):

@@ -1,47 +1,62 @@
 # Rover simulation
 
-Isaac Lab with CPU physics and a native Newton viewer. No NVIDIA GPU or
-Isaac Sim is needed. Supported setup: Windows x64 with
+The rover uses Isaac Lab and Newton for simulation. CPU mode uses native MuJoCo
+and can run on a machine without a GPU. CUDA mode uses MuJoCo Warp and a
+CUDA-enabled PyTorch build. Both modes run without Isaac Sim. The commands below
+are for Windows x64 with
 [Git](https://git-scm.com/downloads) and [uv](https://docs.astral.sh/uv/).
 
-## Setup
+## Run on CPU
 
-From this folder, run once:
+From the `Simulation` folder, set up the CPU environment and run a short
+headless check.
 
 ```powershell
-uv run setup.py
+uv run --locked python setup.py --headless
+uv run --locked python runRover.py --device cpu --viz none --steps 240
 ```
 
-`uv run` syncs the pinned Python dependencies automatically. The setup script
-also installs software OpenGL inside `.venv`; plain `uv sync` installs only
-the Python dependencies. Initial setup needs internet access.
+CPU is the default device and dependency group. Use `uv run --locked python setup.py`
+without `--headless` to install software OpenGL for the CPU viewer.
+Initial setup needs internet access.
+
+## Run on an NVIDIA GPU
+
+Install a driver that supports CUDA 12.8 and check that `nvidia-smi` lists the
+GPU. The CUDA group installs the matching PyTorch wheels. In PowerShell, from
+the `Simulation` folder, use a separate environment to keep both builds installed.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = '.venv-cuda'
+uv run --locked --no-group cpu --group cuda python setup.py --headless
+uv run --locked --no-group cpu --group cuda python runRover.py --device cuda --viz none --steps 240
+Remove-Item Env:UV_PROJECT_ENVIRONMENT
+```
+
+CUDA mode defaults to headless and uses the first visible GPU. The command
+prints the simulation device on startup. Use `--steps 0` or omit `--steps` to run
+until Ctrl+C. Headless mode keeps the camera and lidar active.
 
 ## Run with the visualizer
 
 ```powershell
-uv run python runRover.py --viz newton_gl
+uv run --locked python runRover.py --viz newton_gl
 ```
 
-This opens the native Newton 3D window using CPU-only graphics. The visualizer
-is the default, so `uv run python runRover.py` does the same thing.
+After the CPU viewer setup, this opens the native Newton 3D window using CPU
+software OpenGL. The visualizer is the default in CPU mode.
 
 Middle-drag to orbit, Shift + middle-drag to pan, and scroll to zoom.
 The camera selector switches to the rover's front camera. Close the window
 or press Ctrl+C to stop. The first run may take longer while kernels compile.
 
-## Run headless
+## Connect a training loop
 
-```powershell
-# Run continuously without a window; stop with Ctrl+C
-uv run python runRover.py --viz none
-
-# Stop automatically after 240 physics steps (2 simulated seconds)
-uv run python runRover.py --viz none --steps 240
-```
-
-Headless mode keeps the controller, camera and lidar active on the CPU, with
-no display required. It runs as fast as the CPU allows rather than pacing to
-real time. Use `--steps N` with either mode to limit the run.
+`runRover.py` runs one rover with a fixed controller. A training loop needs its
+own policy, rewards, and episode resets. Use the selected simulation device for
+the policy and observations, for example `device = robot.data.root_pos_w.torch.device`
+and `policy = policy.to(device)` before constructing the optimizer. Keep
+simulation observations and policy actions on that device through each step.
 
 ## Edit the simulation
 
@@ -58,5 +73,3 @@ or meshes, rebuild it from this folder with:
 ```powershell
 uv run python buildRover/makeRover.py
 ```
-
-This configuration runs one rover per process, entirely on the CPU.
