@@ -19,6 +19,8 @@ def differential_drive(v, yaw_rate):
 
 
 def run_simulator(sim, scene, max_steps, realtime=False):
+    import torch
+
     controller = RoverController()
     robot = scene["robot"]
     left_ids = [robot.joint_names.index(name) for name in ("wheel_front_left_joint", "wheel_rear_left_joint")]
@@ -30,8 +32,12 @@ def run_simulator(sim, scene, max_steps, realtime=False):
     while sim.is_running() and (max_steps == 0 or step < max_steps):
         v, yaw_rate = controller.update(robot, scene["camera"], scene["lidar"], dt)
         left_speed, right_speed = differential_drive(v, yaw_rate)
-        targets[:, left_ids] = left_speed
-        targets[:, right_ids] = right_speed
+        targets[:, left_ids] = torch.as_tensor(
+            left_speed, device=targets.device, dtype=targets.dtype
+        ).reshape(-1, 1)
+        targets[:, right_ids] = torch.as_tensor(
+            right_speed, device=targets.device, dtype=targets.dtype
+        ).reshape(-1, 1)
         robot.actuators.target_command.set_velocity_index(value=targets)
         scene.write_data_to_sim()
         sim.step()
@@ -42,19 +48,23 @@ def run_simulator(sim, scene, max_steps, realtime=False):
             delay = wall_start + step * dt - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-        if step % 120 == 0:
-            print(f"time={step * dt:.1f}s position={robot.data.root_pos_w.torch.tolist()}", flush=True)
+        # if step % 120 == 0:
+        #     print(f"time={step * dt:.1f}s position={robot.data.root_pos_w.torch.tolist()}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=0, help="Stop after N steps; 0 runs until Ctrl+C.")
-    parser.add_argument("--num-envs", type=int, choices=[1], default=1, help="The rover scene has one arena.")
+    parser.add_argument("--num-envs", type=int, default=1, help="Independent rover worlds sharing one static arena.")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--viz", choices=["none", "newton_gl"], help="Defaults to newton_gl for CPU and none for CUDA.")
     args = parser.parse_args()
     if args.steps < 0:
         parser.error("--steps must be non-negative")
+    if args.num_envs < 1:
+        parser.error("--num-envs must be positive")
+    if args.device == "cpu" and args.num_envs > 1:
+        parser.error("Native MuJoCo on CPU supports one world per process. Use --device cuda for --num-envs > 1.")
 
     device = configure_runtime(args.device)
     cpu = device == "cpu"
@@ -83,7 +93,8 @@ def main():
         use_fabric=False,
         physics=NewtonCfg(use_cuda_graph=not cpu, solver_cfg=solver_cfg),
     )
-    scene_cfg = RoverSceneCfg(num_envs=args.num_envs, env_spacing=10.0)
+    # Each rover has its own Newton world at the origin of the same global arena.
+    scene_cfg = RoverSceneCfg(num_envs=args.num_envs, env_spacing=0.0)
     if viz == "newton_gl":
         from _support.opengl import close_windows
         from isaaclab.visualizers import PerspectiveCameraCfg, SceneCameraCfg, VisualizerCfg, WindowCfg
@@ -113,7 +124,7 @@ def main():
         sim.reset()
         if cpu and viz == "newton_gl":
             verify_software_opengl()
-        print(f"Isaac Lab rover initialized on {device}.", flush=True)
+        print(f"Isaac Lab rover initialized on {device}. Worlds: {scene.num_envs}", flush=True)
         run_simulator(sim, scene, args.steps, realtime=viz != "none")
         if cpu:
             verify_cpu_runtime()

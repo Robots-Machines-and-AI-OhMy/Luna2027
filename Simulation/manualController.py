@@ -1,3 +1,6 @@
+import random
+
+
 class RoverController:
     def __init__(self):
         pass
@@ -9,7 +12,7 @@ class RoverController:
         rgb = camera.data.output["rgb"].torch
         lidar = lidar.data.ray_hits_w.torch
 
-        velocity = 0.5
-        yawRate = 0.2 #rads/s
+        velocity = 0.5 * random.random()
+        yawRate = 0.2  * random.random() #rads/s
 
         return velocity, yawRate

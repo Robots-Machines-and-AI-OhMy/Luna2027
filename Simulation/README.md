@@ -37,6 +37,21 @@ CUDA mode defaults to headless and uses the first visible GPU. The command
 prints the simulation device on startup. Use `--steps 0` or omit `--steps` to run
 until Ctrl+C. Headless mode keeps the camera and lidar active.
 
+## Run parallel rover worlds
+
+In the CUDA environment, set `--num-envs` to the number of independent rover
+worlds to simulate together.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = '.venv-cuda'
+uv run --locked --no-group cpu --group cuda python runRover.py --device cuda --viz none --num-envs 8 --steps 240
+Remove-Item Env:UV_PROJECT_ENVIRONMENT
+```
+
+All rovers start at the same coordinates and share one static arena layout.
+Each world has its own rover physics and camera, and the lidar sees only the
+shared obstacles. CPU mode supports one world per process.
+
 ## Run with the visualizer
 
 ```powershell
@@ -52,11 +67,12 @@ or press Ctrl+C to stop. The first run may take longer while kernels compile.
 
 ## Connect a training loop
 
-`runRover.py` runs one rover with a fixed controller. A training loop needs its
-own policy, rewards, and episode resets. Use the selected simulation device for
-the policy and observations, for example `device = robot.data.root_pos_w.torch.device`
-and `policy = policy.to(device)` before constructing the optimizer. Keep
-simulation observations and policy actions on that device through each step.
+`runRover.py` uses a fixed controller by default. A controller can return
+one speed tensor and one yaw-rate tensor, each of shape `(num_envs,)`, to
+drive the rovers independently. Sensor tensors use the same leading
+environment dimension. A training loop provides the policy, rewards, and
+episode resets. Use `robot.data.root_pos_w.torch.device` for the policy and
+observations, and reset only the environments whose episodes ended.
 
 ## Edit the simulation
 

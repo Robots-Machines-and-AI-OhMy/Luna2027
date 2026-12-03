@@ -378,6 +378,7 @@ _LIDAR_MESHES = [f"/World/rock_{i}" for i in range(1, len(BOULDER_SPECS) + 1)] +
 
 @configclass
 class RoverSceneCfg(InteractiveSceneCfg):
+    # Static arena assets stay outside {ENV_REGEX_NS} so Newton shares them across worlds.
     # Convex terrain pieces with negative-height crater depressions.
     ground = AssetBaseCfg(
         prim_path="/World/Ground",
@@ -460,7 +461,7 @@ class RoverSceneCfg(InteractiveSceneCfg):
             horizontal_fov_range=(-180.0, 180.0),
             horizontal_res=1.0,
         ),
-        # Horizontal LiDAR sees the boulders/column, not invisible boundary coordinates.
+        # Only the shared rocks and column are ray targets, so other rovers never appear.
         # A planar scan is not sufficient to reliably detect downward craters.
         mesh_prim_paths=_LIDAR_MESHES,
         debug_vis=False,
