@@ -13,7 +13,7 @@ def prepare_software_opengl():
     global _dll_directory, _opengl_library
     os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
     os.environ["GALLIUM_DRIVER"] = "llvmpipe"
-    if sys.platform == "win32":
+    if sys.platform == "win32" and _opengl_library is None:
         mesa = Path(sys.prefix) / "mesa" / "x64"
         library = mesa / "opengl32.dll"
         if not library.is_file():
@@ -52,3 +52,13 @@ def close_windows():
 
     for window in list(app.windows):
         window.close()
+
+    # Newton's viewer closes the window without destroying its UI contexts.
+    # Retire them before a fresh arena opens a new GL context.
+    if "imgui_bundle" in sys.modules:
+        from imgui_bundle import imgui, implot
+
+        if implot.get_current_context() is not None:
+            implot.destroy_context()
+        if imgui.get_current_context() is not None:
+            imgui.destroy_context()

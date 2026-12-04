@@ -50,7 +50,7 @@ def main():
                 return command
 
         # Use the saved weights with deterministic actions and no optimizer updates.
-        controller = ViewingController(robot=scene["robot"])
+        controller = ViewingController(robot=scene["robot"], obstacle_specs=scene.rover_obstacles)
         controller.loadCheckpoint(args.checkpoint, loadOptimizer=False)
         for module in (controller.cameraEncoder, controller.lidarEncoder, controller.model):
             module.eval()

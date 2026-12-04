@@ -1,21 +1,15 @@
-import random
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import torch
 import torch.nn as nn
-from Simulation.scene import X_MIN, X_MAX, Y_MIN, Y_MAX
+from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
+from .ppo import ROLLOUT_ACTIONS, optimize
 
 class RoverController:
-    def __init__(self, robot, *, hazards=None, **kwargs):
-        self.start_xy = robot.data.root_pos_w.torch[:, :2].clone()
-        numRovers = self.start_xy.shape[0]
-        device = self.start_xy.device
-
-        lowerBound = torch.tensor([X_MIN, Y_MIN], device=device)
-        upperBound = torch.tensor([X_MAX, Y_MAX], device=device)
-        samples = torch.rand((numRovers, 2), device=device)
-        self.goals = lowerBound + samples * (upperBound - lowerBound)
+    def __init__(self, robot, *, hazards=None, scene=None, obstacle_specs=(), **kwargs):
+        position = robot.data.root_pos_w.torch[:, :2]
+        device = position.device
 
         # Use a basic CNN to encode the camera imagery
         self.cameraEncoder = nn.Sequential(
@@ -42,25 +36,38 @@ class RoverController:
             nn.Linear(64, 2),
         ).to(device)
 
-        self.goalElapsed = self.start_xy.new_zeros(numRovers)
-        self.hazards = hazards
-        self.actionHazards = torch.zeros((numRovers, 2), dtype=torch.bool, device=device)
+        self.metrics = EpisodeMetrics(position)
 
-        # Initialize the optimizer to train the model
-        self.optimizer = torch.optim.Adam(
-            [*self.cameraEncoder.parameters(), *self.lidarEncoder.parameters(), *self.model.parameters()],
-            lr=1e-4
-        )
+        self.value = nn.Sequential(nn.Linear(164, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
+        self.logStd = nn.Parameter(position.new_full((2,), -0.693147))
+        self.parameters = [
+            *self.cameraEncoder.parameters(), *self.lidarEncoder.parameters(),
+            *self.model.parameters(), *self.value.parameters(), self.logStd,
+        ]
+        self.optimizer = torch.optim.Adam(self.parameters, lr=3e-4)
 
-        self.stepsBeforeUpdate = 0
-        self.heldCommand = None
-        self.startDistanceToGoal = None
-        self.actionLogProb = None
+        self.rollout = []
+        self.startArena(robot, hazards=hazards, scene=scene, obstacle_specs=obstacle_specs)
 
-        # Save every 1,000 optimizer updates when the launcher supplies a path.
+        # Save every ten PPO rollout updates when the launcher supplies a path.
         self.checkpointPath = None
         self.optimizerUpdates = 0
         self.lastLoss = None
+
+    def startArena(self, robot, *, hazards, scene, obstacle_specs=()):
+        position = robot.data.root_pos_w.torch[:, :2]
+        numRovers = position.shape[0]
+        self.scene = scene
+        self.hazards = hazards
+        self.goalCandidates = goal_candidates(position, scene.rover_obstacles if scene is not None else obstacle_specs)
+        self.goals = sample_goals(self.goalCandidates, position)
+        self.goalElapsed = position.new_zeros(numRovers)
+        self.actionHazards = torch.zeros((numRovers, 2), dtype=torch.bool, device=position.device)
+        self.active = torch.ones(numRovers, dtype=torch.bool, device=position.device)
+        self.stepsBeforeUpdate = 0
+        self.heldCommand = None
+        self.startDistanceToGoal = None
+        self.pending = None
 
     def saveCheckpoint(self, path):
         # Save all trainable modules and Adam state for resuming training.
@@ -73,6 +80,8 @@ class RoverController:
             "camera": self.cameraEncoder.state_dict(),
             "lidar": self.lidarEncoder.state_dict(),
             "model": self.model.state_dict(),
+            "value": self.value.state_dict(),
+            "log_std": self.logStd.detach(),
             "optimizer": self.optimizer.state_dict(),
             "updates": self.optimizerUpdates,
             "last_loss": lastLoss,
@@ -105,99 +114,106 @@ class RoverController:
         self.model.load_state_dict(checkpoint["model"])
         self.optimizerUpdates = checkpoint["updates"]
         self.lastLoss = checkpoint.get("last_loss")  # Older checkpoints omit the loss.
-        if loadOptimizer:
-            self.optimizer.load_state_dict(checkpoint["optimizer"])
+        if "value" in checkpoint:
+            self.value.load_state_dict(checkpoint["value"])
+            with torch.no_grad():
+                self.logStd.copy_(checkpoint["log_std"])
+            if loadOptimizer:
+                self.optimizer.load_state_dict(checkpoint["optimizer"])
+        elif loadOptimizer:
+            self.optimizerUpdates = 0
+            self.lastLoss = None
+            print("Loaded a legacy policy. Starting a fresh PPO optimizer and value function.", flush=True)
 
+    def observe(self, robot, camera, lidar):
+        rgb = camera.data.output["rgb"].torch.permute(0, 3, 1, 2).clone()
+        lidar = lidar.data
+        offsets = lidar.ray_hits_w.torch - lidar.pos_w.torch[:, None, :]
+        ranges = torch.linalg.vector_norm(offsets, dim=-1)
+        ranges = torch.where(torch.isfinite(ranges), ranges, 3.0).clamp(max=3.0) / 3.0
+
+        position = robot.data.root_pos_w.torch[:, :2]
+        dx, dy = (self.goals - position).unbind(dim=-1)
+        yaw = robot.data.heading_w.torch
+        cosYaw, sinYaw = yaw.cos(), yaw.sin()
+        goal = torch.stack((dx * cosYaw + dy * sinYaw, -dx * sinYaw + dy * cosYaw), dim=-1)
+        return rgb, ranges, torch.cat((position, goal), dim=-1)
+
+    def policyAndValue(self, observation):
+        rgb, ranges, navigation = observation
+        features = torch.cat((self.cameraEncoder(rgb.float() / 255.0), self.lidarEncoder(ranges), navigation), dim=-1)
+        policy = torch.distributions.Normal(self.model(features), self.logStd.clamp(-3.0, 0.0).exp())
+        return policy, self.value(features).squeeze(-1)
+
+    def scoreAction(self, position, distance):
+        reached = (distance <= 0.2) & self.active
+        obstacle, crater = (self.actionHazards & self.active[:, None]).unbind(dim=1)
+        success = reached & ~obstacle & ~crater
+        if self.scene is None and not self.model.training:
+            # The checkpoint viewer continues from each goal without teleporting.
+            self.goals[success] = sample_goals(self.goalCandidates, position[success])
+            return torch.ones_like(self.active)
+
+        timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
+        reward = self.startDistanceToGoal - distance + 2 * success - timePenalty - 5 * obstacle - 8 * crater
+        done = success | obstacle | crater | ((self.goalElapsed >= EPISODE_SECONDS) & self.active)
+        if self.pending is not None:
+            self.rollout.append((*self.pending, reward, done, self.active))
+        self.metrics.record(done, success, obstacle, crater, self.goalElapsed)
+        self.actionHazards.zero_()
+        envIds = done.nonzero().flatten()
+        if envIds.numel():
+            spawn = reset_rovers(self.scene, envIds) if self.scene is not None else position[envIds]
+            self.goals[envIds] = sample_goals(self.goalCandidates, spawn)
+            self.goalElapsed[envIds] = 0
+        # Give reset rovers one zero-command interval to capture fresh sensors.
+        return ~done if self.scene is not None else torch.ones_like(self.active)
+
+    def optimizeRollout(self, nextValue):
+        with torch.enable_grad():
+            optimize(self, self.rollout, nextValue)
+        self.rollout.clear()
+        self.metrics.report()
+        if self.checkpointPath is not None and self.optimizerUpdates % 10 == 0:
+            self.saveCheckpoint(self.checkpointPath)
+
+    def finish(self):
+        if self.rollout:
+            self.optimizeRollout(self.pending[3])
+        else:
+            self.metrics.report()
+
+    @torch.no_grad()
     def update(self, robot, camera, lidar, dt):
         if self.startDistanceToGoal is not None:
-            self.goalElapsed += dt
-            if self.hazards is not None and self.actionLogProb is not None:
-                # Keep contacts from every physics step until the held action is scored.
+            self.goalElapsed += dt * self.active
+            if self.hazards is not None:
                 self.actionHazards |= self.hazards.sample()
         if self.stepsBeforeUpdate > 0:
             self.stepsBeforeUpdate -= 1
             return self.heldCommand
 
         position = robot.data.root_pos_w.torch[:, :2]
-        goalOffset = self.goals - position
-        distanceToGoalNormed = torch.linalg.vector_norm(goalOffset, dim=-1)
-
-        # Both training and viewing advance the goal after a completed command.
+        distance = torch.linalg.vector_norm(self.goals - position, dim=-1)
         if self.startDistanceToGoal is not None:
-            reached = distanceToGoalNormed <= 0.2 # Consider reached if within 20cm
+            self.active = self.scoreAction(position, distance)
 
-            if self.actionLogProb is not None:
-                # The cost grows with simulated time and reaches half its limit at 10 seconds.
-                timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
-                progress = self.startDistanceToGoal - distanceToGoalNormed
-                obstacleHit, inCrater = self.actionHazards.unbind(dim=1)
-                reward = progress + 2 * reached - timePenalty - 5 * obstacleHit - 8 * inCrater
-                self.actionHazards.zero_()
-                loss = -(self.actionLogProb * reward).mean()
+        observation = self.observe(robot, camera, lidar)
+        policy, value = self.policyAndValue(observation)
+        if len(self.rollout) == ROLLOUT_ACTIONS:
+            self.optimizeRollout(value)
+            policy, value = self.policyAndValue(observation)
 
-                self.optimizer.zero_grad()
-                loss.backward()
-                self.optimizer.step()
-
-                # Count completed training updates for periodic checkpoint saves.
-                self.optimizerUpdates += 1
-                # Keep the loss detached and convert it to a number only when saving.
-                self.lastLoss = loss.detach()
-                if self.checkpointPath is not None and self.optimizerUpdates % 1000 == 0:
-                    self.saveCheckpoint(self.checkpointPath)
-
-            if reached.any():
-                # Set new goal for any rovers that have reached goal
-                # Keep the bounds on the same device as the rover batch during CUDA training.
-                lowerBound = position.new_tensor([X_MIN, Y_MIN])
-                upperBound = position.new_tensor([X_MAX, Y_MAX])
-                self.goals[reached] = lowerBound + torch.rand_like(self.goals[reached]) * (upperBound - lowerBound)
-                self.goalElapsed[reached] = 0.0
-
-                # Update distance to goals
-                goalOffset = self.goals - position
-                distanceToGoalNormed = torch.linalg.vector_norm(goalOffset, dim=-1)
-
-        # Get positon and RGB
-
-
-        rgb = camera.data.output["rgb"].torch
-        cameraFeatures = self.cameraEncoder(rgb.permute(0, 3, 1, 2).float() / 255.0)
-
-        # Measure each hit relative to the LiDAR origin.
-        lidar = lidar.data
-        lidarOffsets = lidar.ray_hits_w.torch - lidar.pos_w.torch[:, None, :]
-        ranges = torch.linalg.norm(lidarOffsets, dim=-1)
-        ranges = torch.where(torch.isfinite(ranges), ranges, 3.0)
-        lidarFeatures = self.lidarEncoder(ranges.clamp(max=3.0) / 3.0)
-
-        yaw = robot.data.heading_w.torch
-        dx, dy = goalOffset.unbind(dim=-1)
-        cosYaw, sinYaw = yaw.cos(), yaw.sin()
-
-        goalForward = dx * cosYaw + dy * sinYaw
-        goalLeft = -dx * sinYaw + dy * cosYaw
-        goal = torch.stack((goalForward, goalLeft), dim=-1)
-
-        inputs = torch.cat((cameraFeatures, lidarFeatures, position, goal), dim=-1)
-
-        actionMean = self.model(inputs)
         if self.model.training:
-            # Sample exploratory actions during training and keep their log probabilities.
-            policy = torch.distributions.Normal(actionMean, 0.5)
-            rawAction = policy.sample()
-            self.actionLogProb = policy.log_prob(rawAction).sum(dim=-1)
+            action = policy.sample()
+            self.pending = (observation, action, policy.log_prob(action).sum(dim=-1), value)
         else:
-            # The viewer drives with the saved policy's mean action.
-            rawAction = actionMean
-            self.actionLogProb = None
+            action = policy.mean
 
-        velocity = 2 * rawAction[:, 0].tanh() # Bound velocity to [-2, 2] m/s
-        yawRate = 1 * rawAction[:, 1].tanh() # Bound yaw rate to [-1, 1] rad/s
-
-        self.heldCommand = (velocity, yawRate)
-        self.startDistanceToGoal = distanceToGoalNormed
-
-        # Make it use the same action for 0.1 seconds
-        self.stepsBeforeUpdate = max(1, round(0.1/dt)) - 1
+        velocity, yawRate = action.tanh().unbind(dim=-1)
+        self.heldCommand = (2 * velocity * self.active, yawRate * self.active)
+        self.startDistanceToGoal = torch.linalg.vector_norm(
+            self.goals - robot.data.root_pos_w.torch[:, :2], dim=-1
+        )
+        self.stepsBeforeUpdate = max(1, round(0.1 / dt)) - 1
         return self.heldCommand

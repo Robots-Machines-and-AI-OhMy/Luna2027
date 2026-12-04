@@ -9,7 +9,8 @@ if __name__ == "__main__":
     project = Path(__file__).resolve().parent / "RoverSimulationAndTraining"
     try:
         result = subprocess.run(
-            ["uv", "run", "trainRover.py", *sys.argv[1:]], cwd=project, check=False
+            ["uv", "run", "--project", str(project), str(project / "trainRover.py"), *sys.argv[1:]],
+            check=False,
         )
     except KeyboardInterrupt:
         raise SystemExit(130) from None

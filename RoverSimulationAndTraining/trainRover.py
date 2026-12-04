@@ -2,6 +2,9 @@
 
 import argparse
 from importlib import import_module
+import os
+from pathlib import Path
+import random
 
 from Simulation.runRover import add_simulation_arguments, open_simulation, run_simulator, validate_simulation_arguments
 
@@ -10,6 +13,59 @@ CONTROLLER_MODULES = {
     "random": "AIControllers.RandomController",
     "mlp": "AIControllers.MLPController",
 }
+DEFAULT_ARENA_RESET_STEPS = 30_720
+
+
+def run_mlp(args):
+    controller = None
+    remaining = args.steps or 0
+    reset_steps = args.arena_reset_steps if args.arena_reset_steps is not None else DEFAULT_ARENA_RESET_STEPS
+    if args.eval:
+        reset_steps = 0
+    layout_seed = args.seed
+    seed_text = os.environ.get("ROVER_SEED")
+    layout_rng = random.Random(int(seed_text) if seed_text else None)
+
+    try:
+        while True:
+            chunk = min(remaining, reset_steps) if remaining and reset_steps else remaining or reset_steps
+            with open_simulation(args.device, args.num_envs, args.viz, layout_seed=layout_seed) as (sim, scene):
+                import torch
+                from AIControllers.MLPController import RoverController
+                from Simulation._support.hazards import RoverHazards
+
+                hazards = RoverHazards(sim)
+                if controller is None:
+                    if args.seed is not None:
+                        torch.manual_seed(args.seed)
+                    controller = RoverController(scene["robot"], scene=scene, hazards=hazards)
+                    if args.load:
+                        controller.loadCheckpoint(args.load, loadOptimizer=not args.eval)
+                    if args.eval:
+                        for module in (controller.cameraEncoder, controller.lidarEncoder, controller.model, controller.value):
+                            module.eval()
+                    controller.checkpointPath = args.save
+                else:
+                    controller.startArena(scene["robot"], scene=scene, hazards=hazards)
+
+                try:
+                    steps = run_simulator(sim, scene, chunk, realtime=args.viz == "newton_gl", controller=controller)
+                finally:
+                    controller.finish()
+                if not reset_steps or steps < chunk or not sim.is_running():
+                    break
+                if remaining:
+                    remaining -= steps
+                    if remaining == 0:
+                        break
+
+            layout_seed = layout_rng.randrange(2**31)
+            print(f"Training arena reset after {steps:,} physics steps.", flush=True)
+    except KeyboardInterrupt:
+        pass
+
+    if args.save and controller is not None:
+        controller.saveCheckpoint(args.save)
 
 
 def main():
@@ -25,12 +81,31 @@ def main():
     # Checkpoint flags apply to the trainable MLP controller.
     parser.add_argument(
         "--save", metavar="PATH",
-        help="Base path for new MLP checkpoints saved every 1,000 updates and on exit.",
+        help="Base path for MLP checkpoints saved every 10 PPO rollouts and on exit.",
     )
-    parser.add_argument("--load", metavar="PATH", help="Resume MLP training from a checkpoint.")
+    parser.add_argument("--load", type=Path, metavar="PATH", help="Resume MLP training from a checkpoint.")
+    parser.add_argument("--eval", action="store_true", help="Evaluate a loaded MLP checkpoint with deterministic actions.")
+    parser.add_argument("--seed", type=int, help="Seed the arena layout and MLP sampling.")
+    parser.add_argument(
+        "--arena-reset-steps", type=int,
+        help=f"Generate a new MLP training arena every N physics steps (default: {DEFAULT_ARENA_RESET_STEPS:,}). 0 disables it.",
+    )
     args = parser.parse_args()
     if (args.save or args.load) and args.backend != "mlp":
         parser.error("--save and --load require --backend mlp")
+    if args.load is not None and not args.load.is_file():
+        parser.error(f"checkpoint not found: {args.load.resolve()}")
+    if args.eval and (not args.load or args.save):
+        parser.error("--eval requires --load and cannot be combined with --save")
+    if args.arena_reset_steps is not None:
+        if args.backend != "mlp" or args.eval:
+            parser.error("--arena-reset-steps applies to MLP training")
+        if args.arena_reset_steps < 0:
+            parser.error("--arena-reset-steps must be non-negative")
+    if args.seed is not None:
+        if args.seed < 0 or args.seed >= 2**32:
+            parser.error("--seed must be between 0 and 4294967295")
+        os.environ["ROVER_SEED"] = str(args.seed)
     validate_simulation_arguments(parser, args)
     controller_run = args.backend in CONTROLLER_MODULES
     if args.steps is not None:
@@ -38,6 +113,10 @@ def main():
             parser.error("--steps must be non-negative")
         if not controller_run:
             parser.error("--steps applies to the random and mlp controllers")
+
+    if args.backend == "mlp":
+        run_mlp(args)
+        return
 
     module_name, separator, function_name = CONTROLLER_MODULES.get(args.backend, args.backend).partition(":")
     if not separator:
@@ -56,26 +135,8 @@ def main():
         if not callable(entry):
             parser.error(f"{module_name!r} must provide a callable {function_name}")
         if controller_run:
-            controller_options = {}
-            if args.backend == "mlp":
-                from Simulation._support.hazards import RoverHazards
-
-                controller_options["hazards"] = RoverHazards(sim)
-            controller = entry(robot=scene["robot"], **controller_options)
-            # Restore the training state before starting a fresh simulation run.
-            if args.load:
-                controller.loadCheckpoint(args.load)
-            if args.save:
-                controller.checkpointPath = args.save
-
-            try:
-                run_simulator(sim, scene, args.steps or 0, realtime=args.viz == "newton_gl", controller=controller)
-            except KeyboardInterrupt:
-                if not args.save:
-                    raise
-            # Save the latest weights after a bounded run, viewer close, or Ctrl+C.
-            if args.save:
-                controller.saveCheckpoint(args.save)
+            controller = entry(robot=scene["robot"])
+            run_simulator(sim, scene, args.steps or 0, realtime=args.viz == "newton_gl", controller=controller)
         else:
             entry(sim, scene)
 

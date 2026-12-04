@@ -1,7 +1,6 @@
 import math
 import os
 import random
-from pathlib import Path
 
 import numpy as np
 
@@ -26,7 +25,6 @@ ARENA_WIDTH = 6.88
 ARENA_LENGTH = 5.00
 X_MIN, X_MAX = -ARENA_WIDTH / 2, ARENA_WIDTH / 2
 Y_MIN, Y_MAX = -ARENA_LENGTH / 2, ARENA_LENGTH / 2
-TERRAIN_USD = Path(__file__).resolve().parent / "arena_terrain.usda"
 TERRAIN_STEP = 0.06  # Grid spacing in meters.
 TERRAIN_NX, TERRAIN_NY = 168, 134
 
@@ -100,7 +98,6 @@ COLUMN_SIZE = (0.5, 0.5, 0.7)
 
 # Each boulder picks one of ROCK_SHAPE_COUNT distinct rock shapes at random.
 ROCK_SHAPE_COUNT = 50
-ROCK_DIR = Path(__file__).resolve().parent / "rocks"
 
 
 def _generate_layout(seed):
@@ -147,24 +144,7 @@ def _generate_layout(seed):
     return craters, boulders, shapes
 
 
-_seed_text = os.environ.get("ROVER_SEED")
-LAYOUT_SEED = int(_seed_text) if _seed_text else random.SystemRandom().randrange(2**31)
-# (x, y, width, depth) / (x, y, diameter, height) / (shape_id, yaw)
-CRATER_SPECS, BOULDER_SPECS, BOULDER_SHAPES = _generate_layout(LAYOUT_SEED)
-CRATERS = [(x, y) for x, y, _, _ in CRATER_SPECS]  # kept for code that only needs positions
-
-print(f"[scene] layout seed={LAYOUT_SEED} (set ROVER_SEED={LAYOUT_SEED} to repeat)", flush=True)
-for _i, (_x, _y, _w, _d) in enumerate(CRATER_SPECS, 1):
-    print(f"[scene] crater_{_i}: ({_x:.2f}, {_y:.2f}) width={_w * 100:.1f}cm depth={_d * 100:.1f}cm", flush=True)
-for _i, (_x, _y, _dia, _h) in enumerate(BOULDER_SPECS, 1):
-    print(
-        f"[scene] boulder_{_i}: ({_x:.2f}, {_y:.2f}) diameter={_dia * 100:.1f}cm "
-        f"height={_h * 100:.1f}cm shape=#{BOULDER_SHAPES[_i - 1][0]}",
-        flush=True,
-    )
-
-
-def _write_terrain_usd(path):
+def _write_terrain_usd(path, craters):
     """Create a continuous ground mesh with bowl-shaped holes for the craters.
 
     The ground extends beyond the competition bounds so there is no physical
@@ -179,7 +159,7 @@ def _write_terrain_usd(path):
         for i in range(nx + 1):
             x = x0 + i * step
             z = 0.0
-            for cx, cy, width, depth in CRATER_SPECS:
+            for cx, cy, width, depth in craters:
                 r = math.hypot(x - cx, y - cy)
                 radius = width / 2
                 if r < radius:
@@ -276,11 +256,6 @@ def Xform "Terrain" {
             f.write("    }\n")
         f.write("}\n")
     print(f"[scene] terrain: {len(pieces)} convex collision pieces", flush=True)
-
-
-# Regenerated every run because the craters are randomized. Generated locally:
-# no extra asset download and no dependency on the pxr module.
-_write_terrain_usd(TERRAIN_USD)
 
 
 # ---------------------------------------------------------------------------
@@ -380,12 +355,11 @@ def Xform "Rock" {{
         f.write("    }\n}\n")
 
 
-def _boulder_cfgs():
+def _boulder_cfgs(asset_dir, boulders, shapes):
     """One static rock mesh per boulder: random shape, exact diameter and height."""
-    ROCK_DIR.mkdir(exist_ok=True)
     cfgs = {}
-    for i, ((x, y, diameter, height), (shape_id, yaw)) in enumerate(zip(BOULDER_SPECS, BOULDER_SHAPES), 1):
-        usd_path = ROCK_DIR / f"rock_{i}.usda"
+    for i, ((x, y, diameter, height), (shape_id, yaw)) in enumerate(zip(boulders, shapes), 1):
+        usd_path = asset_dir / f"rock_{i}.usda"
         _write_rock_usd(usd_path, shape_id, yaw, diameter, height)
         cfgs[f"rock_{i}"] = AssetBaseCfg(
             prim_path=f"/World/rock_{i}",
@@ -393,9 +367,6 @@ def _boulder_cfgs():
             init_state=AssetBaseCfg.InitialStateCfg(pos=(x, y, 0.0)),
         )
     return cfgs
-
-
-_LIDAR_MESHES = [f"/World/rock_{i}" for i in range(1, len(BOULDER_SPECS) + 1)] + ["/World/column"]
 
 
 def _platform_wall_cfgs():
@@ -432,13 +403,6 @@ def _platform_wall_cfgs():
 
 @configclass
 class RoverSceneCfg(InteractiveSceneCfg):
-    # Static arena assets stay outside {ENV_REGEX_NS} so Newton shares them across worlds.
-    # Convex terrain pieces with negative-height crater depressions.
-    ground = AssetBaseCfg(
-        prim_path="/World/Ground",
-        spawn=sim_utils.UsdFileCfg(usd_path=str(TERRAIN_USD)),
-    )
-
     # Lighting
     light = AssetBaseCfg(
         prim_path="/World/Light",
@@ -469,8 +433,6 @@ class RoverSceneCfg(InteractiveSceneCfg):
 
     # Collision walls follow the terrain edge beyond the competition bounds.
     locals().update(_platform_wall_cfgs())
-    # Randomized boulders (3-6, each one of 50 rock shapes): adds rock_1 ... rock_N as scene entities.
-    locals().update(_boulder_cfgs())
 
     # Craters are depressed areas of the terrain mesh, not raised obstacles.
     column = AssetBaseCfg(
@@ -521,6 +483,31 @@ class RoverSceneCfg(InteractiveSceneCfg):
         ),
         # Only the shared rocks and column are ray targets, so other rovers never appear.
         # A planar scan is not sufficient to reliably detect downward craters.
-        mesh_prim_paths=_LIDAR_MESHES,
+        mesh_prim_paths=[],
         debug_vis=False,
     )
+
+
+def create_rover_scene(num_envs, asset_dir, seed=None):
+    if seed is None:
+        seed_text = os.environ.get("ROVER_SEED")
+        seed = int(seed_text) if seed_text else random.SystemRandom().randrange(2**31)
+    craters, boulders, shapes = _generate_layout(seed)
+    print(f"[scene] layout seed={seed} (set ROVER_SEED={seed} to repeat)", flush=True)
+    for i, (x, y, width, depth) in enumerate(craters, 1):
+        print(f"[scene] crater_{i}: ({x:.2f}, {y:.2f}) width={width * 100:.1f}cm depth={depth * 100:.1f}cm", flush=True)
+    for i, ((x, y, diameter, height), (shape, _)) in enumerate(zip(boulders, shapes), 1):
+        print(
+            f"[scene] boulder_{i}: ({x:.2f}, {y:.2f}) diameter={diameter * 100:.1f}cm "
+            f"height={height * 100:.1f}cm shape=#{shape}", flush=True,
+        )
+
+    terrain_path = asset_dir / "arena_terrain.usda"
+    _write_terrain_usd(terrain_path, craters)
+    cfg = RoverSceneCfg(num_envs=num_envs, env_spacing=0.0)
+    cfg.ground = AssetBaseCfg(prim_path="/World/Ground", spawn=sim_utils.UsdFileCfg(usd_path=str(terrain_path)))
+    rocks = _boulder_cfgs(asset_dir, boulders, shapes)
+    for name, rock_cfg in rocks.items():
+        setattr(cfg, name, rock_cfg)
+    cfg.lidar.mesh_prim_paths = [rock.prim_path for rock in rocks.values()] + [cfg.column.prim_path]
+    return cfg, (*craters, *boulders)

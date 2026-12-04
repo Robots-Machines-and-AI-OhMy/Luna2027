@@ -74,8 +74,25 @@ CPU supports one rover world per process. Use CUDA for multiple worlds.
 Choose `--viz newton_gl` for the viewer or `--viz none` for a headless run.
 
 These commands call the selected controller's `update()` method each simulation
-step. Add `--steps 240` for a bounded run. The current MLP controller reads
-sensor data and generates random commands.
+step. Add `--steps 240` for a bounded run. The `mlp` controller trains from
+128-action PPO rollouts. It samples clear goals and starts a new attempt after
+reaching a goal, hitting an obstacle, entering a crater, or taking 30 seconds.
+The training log reports success rate, mean time for successful attempts,
+collisions per attempt, and crater entries per attempt.
+
+MLP training also rebuilds the arena with a new rock and crater layout every
+30,720 physics steps while retaining the policy and optimizer. Use
+`--arena-reset-steps N` to change the interval or `--arena-reset-steps 0` to
+keep one layout throughout training. `--seed` makes the sequence of layouts
+repeatable, and `--eval` uses a single layout for checkpoint comparisons.
+
+Train and evaluate a checkpoint with a fixed arena and sampling seed. Use the
+same seed and step budget when comparing checkpoints.
+
+```powershell
+uv run trainRover.py --backend mlp --device cpu --viz none --seed 42 --steps 20000 --save rover.pt
+uv run trainRover.py --backend mlp --device cpu --viz none --seed 123 --steps 20000 --eval --load "path\to\checkpoint.pt"
+```
 
 To launch your own training code, pass its module name to `trainRover.py`.
 For example, a module you add at `AIControllers/my_trainer.py` can expose a

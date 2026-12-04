@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 
@@ -59,6 +60,7 @@ def run_simulator(sim, scene, max_steps, realtime=False, *, controller=None):
                 time.sleep(delay)
         # if step % 120 == 0:
         #     print(f"time={step * dt:.1f}s position={robot.data.root_pos_w.torch.tolist()}", flush=True)
+    return step
 
 
 def add_simulation_arguments(parser, default_viz=None):
@@ -76,7 +78,12 @@ def validate_simulation_arguments(parser, args):
 
 
 @contextmanager
-def open_simulation(device, num_envs, viz=None):
+def open_simulation(device, num_envs, viz=None, *, layout_seed=None):
+    with TemporaryDirectory(prefix="luna-arena-") as asset_dir:
+        yield from _open_simulation(device, num_envs, viz, layout_seed, Path(asset_dir))
+
+
+def _open_simulation(device, num_envs, viz, layout_seed, asset_dir):
     device = configure_runtime(device)
     cpu = device == "cpu"
     viz = viz or ("newton_gl" if cpu else "none")
@@ -87,7 +94,7 @@ def open_simulation(device, num_envs, viz=None):
     from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
 
     from .buildRover.makeRover import ROVER_USD, build_rover
-    from .scene import RoverSceneCfg
+    from .scene import create_rover_scene
 
     if not ROVER_USD.is_file():
         build_rover()
@@ -105,7 +112,7 @@ def open_simulation(device, num_envs, viz=None):
         physics=NewtonCfg(use_cuda_graph=not cpu, solver_cfg=solver_cfg),
     )
     # Each rover has its own Newton world at the origin of the same global arena.
-    scene_cfg = RoverSceneCfg(num_envs=num_envs, env_spacing=0.0)
+    scene_cfg, obstacles = create_rover_scene(num_envs, asset_dir, layout_seed)
     if viz == "newton_gl":
         from ._support.opengl import close_windows
         from isaaclab.visualizers import PerspectiveCameraCfg, SceneCameraCfg, VisualizerCfg, WindowCfg
@@ -132,6 +139,7 @@ def open_simulation(device, num_envs, viz=None):
             cleanup.callback(close_windows)
         sim = sim_utils.SimulationContext(sim_cfg)
         scene = instantiate(scene_cfg)
+        scene.rover_obstacles = obstacles
         sim.reset()
         if cpu and viz == "newton_gl":
             verify_software_opengl()
