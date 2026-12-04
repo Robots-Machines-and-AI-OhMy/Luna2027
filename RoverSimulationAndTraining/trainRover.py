@@ -56,7 +56,12 @@ def main():
         if not callable(entry):
             parser.error(f"{module_name!r} must provide a callable {function_name}")
         if controller_run:
-            controller = entry(robot=scene["robot"])
+            controller_options = {}
+            if args.backend == "mlp":
+                from Simulation._support.hazards import RoverHazards
+
+                controller_options["hazards"] = RoverHazards(sim)
+            controller = entry(robot=scene["robot"], **controller_options)
             # Restore the training state before starting a fresh simulation run.
             if args.load:
                 controller.loadCheckpoint(args.load)

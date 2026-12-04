@@ -222,6 +222,13 @@ def _write_terrain_usd(path):
                 end_j * stride + end_i, end_j * stride + i,
             )])
 
+    # Author visible surface meshes separately from the convex physics shapes.
+    surface_by_shade = {}
+    for top in pieces:
+        mean_depth = -sum(z for _, _, z in top) / len(top)
+        shade_band = round(8 * min(mean_depth / CRATER_DEPTH_RANGE[0], 1.0))
+        surface_by_shade.setdefault(shade_band, []).append(top)
+
     with path.open("w", encoding="utf-8") as f:
         f.write('''#usda 1.0
 (
@@ -231,6 +238,18 @@ def _write_terrain_usd(path):
 )
 def Xform "Terrain" {
 ''')
+        for shade_band, faces in surface_by_shade.items():
+            shade = 0.18 - 0.14 * shade_band / 8
+            vertices = [point for face in faces for point in face]
+            f.write(f'''    def Mesh "Surface_{shade_band}" {{
+        uniform token subdivisionScheme = "none"
+        color3f[] primvars:displayColor = [({shade:.4f}, {shade:.4f}, {shade:.4f})]
+''')
+            f.write("        point3f[] points = [" + ", ".join(
+                f"({x:.5f}, {y:.5f}, {z:.5f})" for x, y, z in vertices) + "]\n")
+            f.write("        int[] faceVertexCounts = [" + ", ".join(str(len(face)) for face in faces) + "]\n")
+            f.write("        int[] faceVertexIndices = [" + ", ".join(map(str, range(len(vertices)))) + "]\n")
+            f.write("    }\n")
         for index, top in enumerate(pieces):
             n = len(top)
             vertices = top + [(x, y, bottom) for x, y, _ in top]
@@ -247,6 +266,7 @@ def Xform "Terrain" {
         uniform token subdivisionScheme = "none"
         uniform token physics:approximation = "convexHull"
         bool physics:collisionEnabled = true
+        token visibility = "invisible"
 ''')
             f.write("        point3f[] points = [" + ", ".join(
                 f"({x:.5f}, {y:.5f}, {z:.5f})" for x, y, z in vertices) + "]\n")
@@ -462,23 +482,26 @@ class RoverSceneCfg(InteractiveSceneCfg):
     # no physical markers. This avoids giving the rover artificial
     # collision/visual localization cues.
 
-    # Front-facing RGB camera
+    # Pitch the front camera down 18 degrees to show terrain ahead of the wheels.
     camera = CameraCfg(
         renderer_cfg=NewtonWarpRendererCfg(use_cuda_graph=False),
         prim_path="{ENV_REGEX_NS}/Robot/Geometry/base_link/front_camera",
         update_period=0.1,
+        update_latest_camera_pose=True,
         height=120,
         width=160,
         data_types=["rgb"],
         spawn=sim_utils.PinholeCameraCfg(
-            focal_length=24.0,
+            focal_length=20.0,
             horizontal_aperture=20.955,
             clipping_range=(0.1, 100.0),
         ),
         offset=CameraCfg.OffsetCfg(
-            pos=(0.30, 0.0, 0.12),
-            rot=(0.5, -0.5, 0.5, -0.5),
-            convention="ros",
+            # The mining mesh extends 0.75 m forward of base_link.
+            pos=(0.80, 0.0, 0.24),
+            # Isaac Lab expects the offset quaternion in (x, y, z, w) order.
+            rot=(0.0, math.sin(math.radians(9)), 0.0, math.cos(math.radians(9))),
+            convention="world",
         ),
     )
 

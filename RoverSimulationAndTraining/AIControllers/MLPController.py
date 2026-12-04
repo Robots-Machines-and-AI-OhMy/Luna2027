@@ -7,7 +7,7 @@ import torch.nn as nn
 from Simulation.scene import X_MIN, X_MAX, Y_MIN, Y_MAX
 
 class RoverController:
-    def __init__(self, robot, **kwargs):
+    def __init__(self, robot, *, hazards=None, **kwargs):
         self.start_xy = robot.data.root_pos_w.torch[:, :2].clone()
         numRovers = self.start_xy.shape[0]
         device = self.start_xy.device
@@ -42,7 +42,9 @@ class RoverController:
             nn.Linear(64, 2),
         ).to(device)
 
-        self.timeElapsed = 0
+        self.goalElapsed = self.start_xy.new_zeros(numRovers)
+        self.hazards = hazards
+        self.actionHazards = torch.zeros((numRovers, 2), dtype=torch.bool, device=device)
 
         # Initialize the optimizer to train the model
         self.optimizer = torch.optim.Adam(
@@ -107,6 +109,11 @@ class RoverController:
             self.optimizer.load_state_dict(checkpoint["optimizer"])
 
     def update(self, robot, camera, lidar, dt):
+        if self.startDistanceToGoal is not None:
+            self.goalElapsed += dt
+            if self.hazards is not None and self.actionLogProb is not None:
+                # Keep contacts from every physics step until the held action is scored.
+                self.actionHazards |= self.hazards.sample()
         if self.stepsBeforeUpdate > 0:
             self.stepsBeforeUpdate -= 1
             return self.heldCommand
@@ -120,8 +127,12 @@ class RoverController:
             reached = distanceToGoalNormed <= 0.2 # Consider reached if within 20cm
 
             if self.actionLogProb is not None:
-                # Reward the model based off of actions made and how much they advanced getting to a goal
-                reward = self.startDistanceToGoal - distanceToGoalNormed + 2 * reached # reward for getting closer to goal and reaching the goal
+                # The cost grows with simulated time and reaches half its limit at 10 seconds.
+                timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
+                progress = self.startDistanceToGoal - distanceToGoalNormed
+                obstacleHit, inCrater = self.actionHazards.unbind(dim=1)
+                reward = progress + 2 * reached - timePenalty - 5 * obstacleHit - 8 * inCrater
+                self.actionHazards.zero_()
                 loss = -(self.actionLogProb * reward).mean()
 
                 self.optimizer.zero_grad()
@@ -141,6 +152,7 @@ class RoverController:
                 lowerBound = position.new_tensor([X_MIN, Y_MIN])
                 upperBound = position.new_tensor([X_MAX, Y_MAX])
                 self.goals[reached] = lowerBound + torch.rand_like(self.goals[reached]) * (upperBound - lowerBound)
+                self.goalElapsed[reached] = 0.0
 
                 # Update distance to goals
                 goalOffset = self.goals - position
