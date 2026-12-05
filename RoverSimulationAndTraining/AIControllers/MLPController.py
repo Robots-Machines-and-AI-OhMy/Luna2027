@@ -62,7 +62,7 @@ class RoverController:
         self.goalCandidates = goal_candidates(position, scene.rover_obstacles if scene is not None else obstacle_specs)
         self.goals = sample_goals(self.goalCandidates, position)
         self.goalElapsed = position.new_zeros(numRovers)
-        self.actionHazards = torch.zeros((numRovers, 2), dtype=torch.bool, device=position.device)
+        self.actionHazards = torch.zeros((numRovers, 3), dtype=torch.bool, device=position.device)
         self.active = torch.ones(numRovers, dtype=torch.bool, device=position.device)
         self.stepsBeforeUpdate = 0
         self.heldCommand = None
@@ -147,7 +147,8 @@ class RoverController:
 
     def scoreAction(self, position, distance):
         reached = (distance <= 0.2) & self.active
-        obstacle, crater = (self.actionHazards & self.active[:, None]).unbind(dim=1)
+        boulder, crater, wall = (self.actionHazards & self.active[:, None]).unbind(dim=1)
+        obstacle = boulder | wall
         success = reached & ~obstacle & ~crater
         if self.scene is None and not self.model.training:
             # The checkpoint viewer continues from each goal without teleporting.
@@ -155,7 +156,8 @@ class RoverController:
             return torch.ones_like(self.active)
 
         timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
-        reward = self.startDistanceToGoal - distance + 2 * success - timePenalty - 5 * obstacle - 8 * crater
+        collisionPenalty = torch.where(boulder, 100, 20 * wall)
+        reward = self.startDistanceToGoal - distance + 2 * success - timePenalty - collisionPenalty - 100 * crater
         done = success | obstacle | crater | ((self.goalElapsed >= EPISODE_SECONDS) & self.active)
         if self.pending is not None:
             self.rollout.append((*self.pending, reward, done, self.active))

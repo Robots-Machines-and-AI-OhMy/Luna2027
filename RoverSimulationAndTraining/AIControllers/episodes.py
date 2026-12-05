@@ -2,7 +2,7 @@
 
 import torch
 
-from Simulation.scene import COLUMN_POS, COLUMN_SIZE, X_MIN, X_MAX, Y_MIN, Y_MAX
+from Simulation.scene import X_MIN, X_MAX, Y_MIN, Y_MAX
 
 
 EPISODE_SECONDS = 30.0
@@ -17,9 +17,7 @@ def goal_candidates(position, obstacle_specs):
     obstacles = position.new_tensor(obstacle_specs).reshape(-1, 4)
     distances = torch.linalg.vector_norm(points[:, None] - obstacles[:, :2], dim=-1)
     outside_bowls_and_rocks = (distances >= obstacles[:, 2] / 2 + clearance).all(dim=1)
-    column_gap = ((points - position.new_tensor(COLUMN_POS)).abs() - position.new_tensor(COLUMN_SIZE[:2]) / 2)
-    outside_column = torch.linalg.vector_norm(column_gap.clamp_min(0), dim=-1) >= clearance
-    candidates = points[outside_bowls_and_rocks & outside_column]
+    candidates = points[outside_bowls_and_rocks]
     if len(candidates) == 0:
         raise RuntimeError("No rover goals have enough clearance in this arena layout.")
     return candidates

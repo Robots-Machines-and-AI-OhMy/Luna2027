@@ -15,12 +15,12 @@ class RoverHazards:
             label = labels[mapping[world, geom]]
             if "/Robot/" in label:
                 self.geom_kind[world, geom] = 1
-            elif label == "/World/column" or label.startswith(
-                ("/World/rock_", "/World/column/", "/World/platform_wall_")
-            ):
+            elif label.startswith("/World/rock_"):
                 self.geom_kind[world, geom] = 2
             elif label.startswith("/World/Ground/TerrainPiece_"):
                 self.geom_kind[world, geom] = 3
+            elif label.startswith("/World/platform_wall_"):
+                self.geom_kind[world, geom] = 4
 
         if not self.solver.use_mujoco_cpu:
             data = self.solver.mjw_data
@@ -28,14 +28,16 @@ class RoverHazards:
             self.contact_slots = torch.arange(data.naconmax, device=self.device_kinds.device)
 
     def sample(self):
-        """Return per-rover obstacle and below-rim terrain contact flags."""
+        """Return per-rover flags for boulder, crater, and wall contact, in that order."""
         if self.solver.use_mujoco_cpu:
             contacts = self.solver.mj_data.contact
             kinds = self.geom_kind[0, contacts.geom]
             rover = (kinds == 1).any(axis=1)
-            obstacle = rover & (kinds == 2).any(axis=1) & (contacts.dist <= 0)
+            touching = rover & (contacts.dist <= 0)
+            boulder = touching & (kinds == 2).any(axis=1)
             crater = rover & (kinds == 3).any(axis=1) & (contacts.pos[:, 2] < -0.035)
-            return torch.tensor([[obstacle.any(), crater.any()]], dtype=torch.bool)
+            wall = touching & (kinds == 4).any(axis=1)
+            return torch.tensor([[boulder.any(), crater.any(), wall.any()]], dtype=torch.bool)
 
         data = self.solver.mjw_data
         contacts = data.contact
@@ -45,9 +47,11 @@ class RoverHazards:
         active = self.contact_slots < wp.to_torch(data.nacon)
         valid_pair = ((geoms >= 0) & (geoms < self.geom_kind.shape[1])).all(dim=1)
         rover = active & valid_pair & (kinds == 1).any(dim=1)
-        obstacle = rover & (kinds == 2).any(dim=1) & (wp.to_torch(contacts.dist) <= 0)
+        touching = rover & (wp.to_torch(contacts.dist) <= 0)
+        boulder = touching & (kinds == 2).any(dim=1)
         crater = rover & (kinds == 3).any(dim=1) & (wp.to_torch(contacts.pos)[:, 2] < -0.035)
-        flags = torch.stack((obstacle, crater), dim=1).int()
-        counts = flags.new_zeros((data.nworld, 2))
+        wall = touching & (kinds == 4).any(dim=1)
+        flags = torch.stack((boulder, crater, wall), dim=1).int()
+        counts = flags.new_zeros((data.nworld, flags.shape[1]))
         counts.index_add_(0, worlds, flags)
         return counts > 0

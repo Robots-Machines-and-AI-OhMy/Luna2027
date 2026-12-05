@@ -93,9 +93,6 @@ OBSTACLE_GAP = 0.30       # min free space between any two obstacles (m)
 START_CLEARANCE = 0.10    # extra free space around the starting zone (m)
 EDGE_MARGIN = 0.05        # keep obstacles fully inside the arena (m)
 
-COLUMN_POS = (0.15, 0.25)
-COLUMN_SIZE = (0.5, 0.5, 0.7)
-
 # Each boulder picks one of ROCK_SHAPE_COUNT distinct rock shapes at random.
 ROCK_SHAPE_COUNT = 50
 
@@ -106,8 +103,6 @@ def _generate_layout(seed):
     n_craters = rng.randint(*CRATER_COUNT_RANGE)
     n_boulders = rng.randint(*BOULDER_COUNT_RANGE)
     sx0, sx1, sy0, sy1 = START_ZONE
-    col_x, col_y = COLUMN_POS
-    col_hx, col_hy = COLUMN_SIZE[0] / 2, COLUMN_SIZE[1] / 2
     placed = []  # (x, y, radius)
 
     def place(radius):
@@ -116,9 +111,6 @@ def _generate_layout(seed):
             y = rng.uniform(Y_MIN + radius + EDGE_MARGIN, Y_MAX - radius - EDGE_MARGIN)
             m = radius + START_CLEARANCE
             if sx0 - m <= x <= sx1 + m and sy0 - m <= y <= sy1 + m:
-                continue
-            m = radius + OBSTACLE_GAP
-            if abs(x - col_x) <= col_hx + m and abs(y - col_y) <= col_hy + m:
                 continue
             if any(math.hypot(x - px, y - py) < radius + pr + OBSTACLE_GAP for px, py, pr in placed):
                 continue
@@ -434,12 +426,6 @@ class RoverSceneCfg(InteractiveSceneCfg):
     # Collision walls follow the terrain edge beyond the competition bounds.
     locals().update(_platform_wall_cfgs())
 
-    # Craters are depressed areas of the terrain mesh, not raised obstacles.
-    column = AssetBaseCfg(
-        prim_path="/World/column",
-        spawn=sim_utils.CuboidCfg(size=COLUMN_SIZE, collision_props=sim_utils.CollisionPropertiesCfg(),),
-        init_state=AssetBaseCfg.InitialStateCfg(pos=(COLUMN_POS[0], COLUMN_POS[1], COLUMN_SIZE[2] / 2)),
-    )
     # Berm and zone extents are coordinate-only (see ZONES / BERM_ZONE above);
     # no physical markers. This avoids giving the rover artificial
     # collision/visual localization cues.
@@ -481,7 +467,7 @@ class RoverSceneCfg(InteractiveSceneCfg):
             horizontal_fov_range=(-180.0, 180.0),
             horizontal_res=1.0,
         ),
-        # Only the shared rocks and column are ray targets, so other rovers never appear.
+        # Only the shared rocks are ray targets, so other rovers never appear.
         # A planar scan is not sufficient to reliably detect downward craters.
         mesh_prim_paths=[],
         debug_vis=False,
@@ -509,5 +495,5 @@ def create_rover_scene(num_envs, asset_dir, seed=None):
     rocks = _boulder_cfgs(asset_dir, boulders, shapes)
     for name, rock_cfg in rocks.items():
         setattr(cfg, name, rock_cfg)
-    cfg.lidar.mesh_prim_paths = [rock.prim_path for rock in rocks.values()] + [cfg.column.prim_path]
+    cfg.lidar.mesh_prim_paths = [rock.prim_path for rock in rocks.values()]
     return cfg, (*craters, *boulders)

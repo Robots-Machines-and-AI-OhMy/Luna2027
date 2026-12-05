@@ -3,7 +3,7 @@
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$/RoverSimulationAndTraining">
       <sourceFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining" isTestSource="false" />
-      <sourceFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining/src" />
+      <sourceFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining/src" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining/.venv" />
       <excludeFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining/.venv-cuda" />
       <excludeFolder url="file://$MODULE_DIR$/RoverSimulationAndTraining/Simulation/.venv" />
