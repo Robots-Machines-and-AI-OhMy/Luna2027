@@ -46,21 +46,42 @@ def reset_rovers(scene, env_ids):
 
 
 class EpisodeMetrics:
+    """Running attempt outcomes for the current arena, so each line shows progress on that layout."""
+
     def __init__(self, position):
-        self.totals = position.new_zeros(5)
+        # attempts, successes, success seconds, boulder, wall, crater, timeout
+        self.totals = position.new_zeros(7)
+        self.arena = 0
 
-    def record(self, done, success, obstacle, crater, elapsed):
-        self.totals += torch.stack((done.sum(), success.sum(), (elapsed * success).sum(), obstacle.sum(), crater.sum()))
+    def start_arena(self):
+        self.totals.zero_()
+        self.arena += 1
 
-    def report(self):
-        attempts, successes, time, collisions, craters = self.totals.tolist()
+    def record(self, done, success, boulder, wall, crater, timeout, elapsed):
+        # A timeout counts only when nothing else ended the attempt.
+        timeout = timeout & ~(success | boulder | wall | crater)
+        self.totals += torch.stack((
+            done.sum(), success.sum(), (elapsed * success).sum(),
+            boulder.sum(), wall.sum(), crater.sum(), timeout.sum(),
+        ))
+
+    def report(self, update):
+        attempts, successes, time, boulders, walls, craters, timeouts = self.totals.tolist()
+        attempts, successes, boulders, walls, craters, timeouts = map(
+            int, (attempts, successes, boulders, walls, craters, timeouts)
+        )
+        label = f"[arena {self.arena:>3} | update {update:>5}]"
         if not attempts:
-            print("Rover metrics: 0 completed attempts", flush=True)
+            print(f"{label} no attempts finished", flush=True)
             return
-        time_text = f"{time / successes:.2f} s" if successes else "n/a"
+
+        def share(count):
+            return f"{count:>4} ({count / attempts:6.1%})"
+
+        time_text = f"{time / successes:5.1f} s" if successes else "    n/a"
         print(
-            f"Rover metrics: {int(attempts)} attempts, {successes / attempts:.1%} success, "
-            f"mean time to goal {time_text}, {collisions / attempts:.2f} collisions/attempt, "
-            f"{craters / attempts:.2f} crater entries/attempt",
+            f"{label} {attempts:>5} attempts | success {share(successes)}, mean {time_text}"
+            f" | boulder {share(boulders)} | wall {share(walls)} | crater {share(craters)}"
+            f" | timeout {share(timeouts)}",
             flush=True,
         )

@@ -496,4 +496,4 @@ def create_rover_scene(num_envs, asset_dir, seed=None):
     for name, rock_cfg in rocks.items():
         setattr(cfg, name, rock_cfg)
     cfg.lidar.mesh_prim_paths = [rock.prim_path for rock in rocks.values()]
-    return cfg, (*craters, *boulders)
+    return cfg, craters, boulders

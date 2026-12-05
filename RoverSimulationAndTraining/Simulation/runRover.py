@@ -112,7 +112,7 @@ def _open_simulation(device, num_envs, viz, layout_seed, asset_dir):
         physics=NewtonCfg(use_cuda_graph=not cpu, solver_cfg=solver_cfg),
     )
     # Each rover has its own Newton world at the origin of the same global arena.
-    scene_cfg, obstacles = create_rover_scene(num_envs, asset_dir, layout_seed)
+    scene_cfg, craters, boulders = create_rover_scene(num_envs, asset_dir, layout_seed)
     if viz == "newton_gl":
         from ._support.opengl import close_windows
         from isaaclab.visualizers import PerspectiveCameraCfg, SceneCameraCfg, VisualizerCfg, WindowCfg
@@ -139,7 +139,8 @@ def _open_simulation(device, num_envs, viz, layout_seed, asset_dir):
             cleanup.callback(close_windows)
         sim = sim_utils.SimulationContext(sim_cfg)
         scene = instantiate(scene_cfg)
-        scene.rover_obstacles = obstacles
+        scene.rover_obstacles = (*craters, *boulders)
+        scene.rover_craters = craters
         sim.reset()
         if cpu and viz == "newton_gl":
             verify_software_opengl()

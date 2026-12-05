@@ -6,6 +6,14 @@ import torch.nn as nn
 from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
 from .ppo import ROLLOUT_ACTIONS, optimize
 
+# Reward per 0.1 s decision. Balanced so a hazard-blind rover still does better driving toward
+# the goal than idling to the timeout, while any hazard stays clearly worse than idling or success.
+# Keep HAZARD_PENALTY above the largest discounted time penalty left in an attempt (~5.4), or
+# crashing on purpose becomes a way to end the time penalty early.
+PROGRESS_WEIGHT = 2.0   # per meter closer to the goal
+SUCCESS_REWARD = 10.0
+HAZARD_PENALTY = 10.0   # boulder, crater, or wall; ends the attempt
+
 class RoverController:
     def __init__(self, robot, *, hazards=None, scene=None, obstacle_specs=(), **kwargs):
         position = robot.data.root_pos_w.torch[:, :2]
@@ -68,6 +76,7 @@ class RoverController:
         self.heldCommand = None
         self.startDistanceToGoal = None
         self.pending = None
+        self.metrics.start_arena()
 
     def saveCheckpoint(self, path):
         # Save all trainable modules and Adam state for resuming training.
@@ -156,12 +165,18 @@ class RoverController:
             return torch.ones_like(self.active)
 
         timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
-        collisionPenalty = torch.where(boulder, 100, 20 * wall)
-        reward = self.startDistanceToGoal - distance + 2 * success - timePenalty - collisionPenalty - 100 * crater
-        done = success | obstacle | crater | ((self.goalElapsed >= EPISODE_SECONDS) & self.active)
+        hazard = boulder | wall | crater
+        reward = (
+            PROGRESS_WEIGHT * (self.startDistanceToGoal - distance)
+            + SUCCESS_REWARD * success
+            - timePenalty
+            - HAZARD_PENALTY * hazard
+        )
+        timeout = (self.goalElapsed >= EPISODE_SECONDS) & self.active
+        done = success | obstacle | crater | timeout
         if self.pending is not None:
             self.rollout.append((*self.pending, reward, done, self.active))
-        self.metrics.record(done, success, obstacle, crater, self.goalElapsed)
+        self.metrics.record(done, success, boulder, wall, crater, timeout, self.goalElapsed)
         self.actionHazards.zero_()
         envIds = done.nonzero().flatten()
         if envIds.numel():
@@ -175,7 +190,7 @@ class RoverController:
         with torch.enable_grad():
             optimize(self, self.rollout, nextValue)
         self.rollout.clear()
-        self.metrics.report()
+        self.metrics.report(self.optimizerUpdates)
         if self.checkpointPath is not None and self.optimizerUpdates % 10 == 0:
             self.saveCheckpoint(self.checkpointPath)
 
@@ -183,7 +198,7 @@ class RoverController:
         if self.rollout:
             self.optimizeRollout(self.pending[3])
         else:
-            self.metrics.report()
+            self.metrics.report(self.optimizerUpdates)
 
     @torch.no_grad()
     def update(self, robot, camera, lidar, dt):

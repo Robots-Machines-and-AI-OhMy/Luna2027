@@ -34,7 +34,7 @@ def run_mlp(args):
                 from AIControllers.MLPController import RoverController
                 from Simulation._support.hazards import RoverHazards
 
-                hazards = RoverHazards(sim)
+                hazards = RoverHazards(sim, scene.rover_craters)
                 if controller is None:
                     if args.seed is not None:
                         torch.manual_seed(args.seed)
