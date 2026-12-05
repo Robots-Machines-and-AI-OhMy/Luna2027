@@ -41,10 +41,10 @@ def main():
                 height = self.goals.new_full((self.goals.shape[0], 1), 0.35)
                 goalMarker.visualize(translations=torch.cat((self.goals, height), dim=-1))
 
-            def update(self, robot, camera, lidar, dt):
+            def update(self, robot, camera, dt):
                 # Goals can change when the policy chooses its next command.
                 choosingCommand = self.stepsBeforeUpdate == 0
-                command = super().update(robot, camera, lidar, dt)
+                command = super().update(robot, camera, dt)
                 if choosingCommand:
                     self.showGoal()
                 return command
@@ -52,7 +52,7 @@ def main():
         # Use the saved weights with deterministic actions and no optimizer updates.
         controller = ViewingController(robot=scene["robot"], obstacle_specs=scene.rover_obstacles)
         controller.loadCheckpoint(args.checkpoint, loadOptimizer=False)
-        for module in (controller.cameraEncoder, controller.lidarEncoder, controller.model):
+        for module in (controller.cameraEncoder, controller.model):
             module.eval()
 
         # Start the checkpoint viewer with an overview so distant goals are in frame.

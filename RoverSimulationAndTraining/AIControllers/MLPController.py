@@ -5,23 +5,31 @@ import torch
 import torch.nn as nn
 from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
 from .ppo import ROLLOUT_ACTIONS, optimize
+from Simulation.scene import ZED_MAX_DEPTH, ZED_MIN_DEPTH
 
-# Reward per 0.1 s decision. Balanced so a hazard-blind rover still does better driving toward
-# the goal than idling to the timeout, while any hazard stays clearly worse than idling or success.
-# Keep HAZARD_PENALTY above the largest discounted time penalty left in an attempt (~5.4), or
-# crashing on purpose becomes a way to end the time penalty early.
+''' Reward per 0.1 s decision. Balanced so a hazard-blind rover still does better driving toward the goal than idling
+to the timeout, while any hazard stays clearly worse than idling or success. Keep HAZARD_PENALTY above the largest
+discounted time penalty left in an attempt (~5.4), or crashing on purpose becomes a way to end the time penalty
+early.'''
+
 PROGRESS_WEIGHT = 2.0   # per meter closer to the goal
 SUCCESS_REWARD = 10.0
 HAZARD_PENALTY = 10.0   # boulder, crater, or wall; ends the attempt
+
+# The camera encoder ends in 32 channels pooled to 2x2.
+CAMERA_FEATURES = 128
+
+# Pre-tanh action noise range: std from 0.05 to 1.
+LOG_STD_MIN, LOG_STD_MAX = -3.0, 0.0
 
 class RoverController:
     def __init__(self, robot, *, hazards=None, scene=None, obstacle_specs=(), **kwargs):
         position = robot.data.root_pos_w.torch[:, :2]
         device = position.device
 
-        # Use a basic CNN to encode the camera imagery
+        # Use a basic CNN to encode the camera imagery: RGB plus a depth channel (see observe)
         self.cameraEncoder = nn.Sequential(
-            nn.Conv2d(3, 16, kernel_size=3),
+            nn.Conv2d(4, 16, kernel_size=3),
             nn.ReLU(),
             nn.Conv2d(16, 32, kernel_size=3),
             nn.ReLU(),
@@ -29,27 +37,21 @@ class RoverController:
             nn.Flatten(),
         ).to(device)
 
-        # Simple linear layer + ReLU to encode the LiDAR points
-        self.lidarEncoder = nn.Sequential(
-            nn.Linear(360, 32),
-            nn.ReLU(),
-        ).to(device)
-
         # Making a basic MLP model
-        # Takes in 128 camera features, 32 LiDAR features, 2 current position, 2 goal position
+        # Takes in 128 camera features (color and depth), 2 current position, 2 goal position
         # Outputs 2 numbers corresponding to target velocity and turn rate
         self.model = nn.Sequential(
-            nn.Linear(128+32+2+2, 64),
+            nn.Linear(CAMERA_FEATURES + 2 + 2, 64),
             nn.ReLU(),
             nn.Linear(64, 2),
         ).to(device)
 
         self.metrics = EpisodeMetrics(position)
 
-        self.value = nn.Sequential(nn.Linear(164, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
+        self.value = nn.Sequential(nn.Linear(CAMERA_FEATURES + 2 + 2, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
         self.logStd = nn.Parameter(position.new_full((2,), -0.693147))
         self.parameters = [
-            *self.cameraEncoder.parameters(), *self.lidarEncoder.parameters(),
+            *self.cameraEncoder.parameters(),
             *self.model.parameters(), *self.value.parameters(), self.logStd,
         ]
         self.optimizer = torch.optim.Adam(self.parameters, lr=3e-4)
@@ -68,10 +70,15 @@ class RoverController:
         self.scene = scene
         self.hazards = hazards
         self.goalCandidates = goal_candidates(position, scene.rover_obstacles if scene is not None else obstacle_specs)
+        self.active = torch.ones(numRovers, dtype=torch.bool, device=position.device)
+        if scene is not None:
+            # Random start pose for the first attempt too; like any reset, the rovers then hold one
+            # zero-command interval so the sensors see the new pose before the first scored decision.
+            position = reset_rovers(scene, torch.arange(numRovers, device=position.device))
+            self.active.zero_()
         self.goals = sample_goals(self.goalCandidates, position)
         self.goalElapsed = position.new_zeros(numRovers)
         self.actionHazards = torch.zeros((numRovers, 3), dtype=torch.bool, device=position.device)
-        self.active = torch.ones(numRovers, dtype=torch.bool, device=position.device)
         self.stepsBeforeUpdate = 0
         self.heldCommand = None
         self.startDistanceToGoal = None
@@ -87,7 +94,6 @@ class RoverController:
         lastLoss = None if self.lastLoss is None else float(self.lastLoss)
         checkpoint = {
             "camera": self.cameraEncoder.state_dict(),
-            "lidar": self.lidarEncoder.state_dict(),
             "model": self.model.state_dict(),
             "value": self.value.state_dict(),
             "log_std": self.logStd.detach(),
@@ -118,8 +124,28 @@ class RoverController:
     def loadCheckpoint(self, path, *, loadOptimizer=True):
         # Load through CPU so a CUDA checkpoint can also open in the CPU viewer.
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        # Checkpoints from before the depth channel have a 3-channel first layer. Start the depth
+        # weights at zero so the loaded policy behaves as before until it learns to use depth.
+        firstConv = checkpoint["camera"]["0.weight"]
+        addDepth = firstConv.shape[1] == 3
+        if addDepth:
+            checkpoint["camera"]["0.weight"] = torch.cat((firstConv, firstConv.new_zeros(firstConv[:, :1].shape)), dim=1)
         self.cameraEncoder.load_state_dict(checkpoint["camera"])
-        self.lidarEncoder.load_state_dict(checkpoint["lidar"])
+        # Checkpoints from before the LiDAR was removed fed its features in after the camera's.
+        # Drop those input columns, folding the encoder's output for an empty scan (every ray at
+        # max range, almost all it ever saw) into the bias so the policy acts as it did then.
+        dropLidar = "lidar" in checkpoint
+        if dropLidar:
+            lidarWeight, lidarBias = checkpoint["lidar"]["0.weight"], checkpoint["lidar"]["0.bias"]
+            lidarFeatures = lidarWeight.shape[0]
+            emptyScan = (lidarWeight.sum(dim=1) + lidarBias).relu()
+            lidarColumns = slice(CAMERA_FEATURES, CAMERA_FEATURES + lidarFeatures)
+            keep = torch.cat((torch.arange(CAMERA_FEATURES), torch.arange(CAMERA_FEATURES + lidarFeatures, CAMERA_FEATURES + lidarFeatures + 4)))
+            for key in ("model", "value"):
+                if key in checkpoint:
+                    weight = checkpoint[key]["0.weight"]
+                    checkpoint[key]["0.bias"] = checkpoint[key]["0.bias"] + weight[:, lidarColumns] @ emptyScan
+                    checkpoint[key]["0.weight"] = weight[:, keep]
         self.model.load_state_dict(checkpoint["model"])
         self.optimizerUpdates = checkpoint["updates"]
         self.lastLoss = checkpoint.get("last_loss")  # Older checkpoints omit the loss.
@@ -127,32 +153,67 @@ class RoverController:
             self.value.load_state_dict(checkpoint["value"])
             with torch.no_grad():
                 self.logStd.copy_(checkpoint["log_std"])
+            self.clampLogStd()  # Older checkpoints may sit just past a bound.
             if loadOptimizer:
-                self.optimizer.load_state_dict(checkpoint["optimizer"])
+                optimizerState = checkpoint["optimizer"]
+                if addDepth:
+                    # Parameter 0 is that first layer's weight; pad its Adam moments the same way.
+                    moments = optimizerState["state"].get(0, {})
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        if key in moments:
+                            moments[key] = torch.cat((moments[key], moments[key].new_zeros(moments[key][:, :1].shape)), dim=1)
+                if dropLidar:
+                    optimizerState = self.withoutLidarState(optimizerState, len(checkpoint["lidar"]), keep)
+                self.optimizer.load_state_dict(optimizerState)
         elif loadOptimizer:
             self.optimizerUpdates = 0
             self.lastLoss = None
             print("Loaded a legacy policy. Starting a fresh PPO optimizer and value function.", flush=True)
 
-    def observe(self, robot, camera, lidar):
-        rgb = camera.data.output["rgb"].torch.permute(0, 3, 1, 2).clone()
-        lidar = lidar.data
-        offsets = lidar.ray_hits_w.torch - lidar.pos_w.torch[:, None, :]
-        ranges = torch.linalg.vector_norm(offsets, dim=-1)
-        ranges = torch.where(torch.isfinite(ranges), ranges, 3.0).clamp(max=3.0) / 3.0
+    def withoutLidarState(self, optimizerState, lidarParameters, keep):
+        # Old parameter order: camera, LiDAR encoder, policy, value, logStd. Remove the LiDAR entries,
+        # renumber the rest, and drop the LiDAR columns from the first policy and value layers' moments.
+        cameraParameters = len(list(self.cameraEncoder.parameters()))
+        firstLayers = (cameraParameters, cameraParameters + len(list(self.model.parameters())))
+        state = {}
+        for index, moments in optimizerState["state"].items():
+            if cameraParameters <= index < cameraParameters + lidarParameters:
+                continue
+            index = index if index < cameraParameters else index - lidarParameters
+            if index in firstLayers:
+                moments = {k: v[:, keep] if torch.is_tensor(v) and v.dim() == 2 else v for k, v in moments.items()}
+            state[index] = moments
+        optimizerState["state"] = state
+        optimizerState["param_groups"][0]["params"] = list(range(len(self.parameters)))
+        return optimizerState
+
+    def observe(self, robot, camera):
+        rgb = camera.data.output["rgb"].torch.permute(0, 3, 1, 2)
+        # Depth as inverse depth (what stereo actually measures), scaled so the ZED's 0.3 m minimum is
+        # 255 and far away tends to 0. Like the ZED, too close, too far, or no surface (sky) reads 0.
+        depth = camera.data.output["distance_to_image_plane"].torch.permute(0, 3, 1, 2)
+        valid = torch.isfinite(depth) & (depth >= ZED_MIN_DEPTH) & (depth <= ZED_MAX_DEPTH)
+        inverse = torch.where(valid, ZED_MIN_DEPTH / depth.clamp(min=ZED_MIN_DEPTH), 0.0)
+        image = torch.cat((rgb, (inverse * 255).round().to(torch.uint8)), dim=1)
 
         position = robot.data.root_pos_w.torch[:, :2]
         dx, dy = (self.goals - position).unbind(dim=-1)
         yaw = robot.data.heading_w.torch
         cosYaw, sinYaw = yaw.cos(), yaw.sin()
         goal = torch.stack((dx * cosYaw + dy * sinYaw, -dx * sinYaw + dy * cosYaw), dim=-1)
-        return rgb, ranges, torch.cat((position, goal), dim=-1)
+        return image, torch.cat((position, goal), dim=-1)
 
     def policyAndValue(self, observation):
-        rgb, ranges, navigation = observation
-        features = torch.cat((self.cameraEncoder(rgb.float() / 255.0), self.lidarEncoder(ranges), navigation), dim=-1)
-        policy = torch.distributions.Normal(self.model(features), self.logStd.clamp(-3.0, 0.0).exp())
+        image, navigation = observation
+        features = torch.cat((self.cameraEncoder(image.float() / 255.0), navigation), dim=-1)
+        # logStd is kept in range after each optimizer step (clampLogStd), not here: clamping in the
+        # forward pass zeroes its gradient once it reaches a bound, freezing exploration for good.
+        policy = torch.distributions.Normal(self.model(features), self.logStd.exp())
         return policy, self.value(features).squeeze(-1)
+
+    @torch.no_grad()
+    def clampLogStd(self):
+        self.logStd.clamp_(LOG_STD_MIN, LOG_STD_MAX)
 
     def scoreAction(self, position, distance):
         reached = (distance <= 0.2) & self.active
@@ -201,7 +262,7 @@ class RoverController:
             self.metrics.report(self.optimizerUpdates)
 
     @torch.no_grad()
-    def update(self, robot, camera, lidar, dt):
+    def update(self, robot, camera, dt):
         if self.startDistanceToGoal is not None:
             self.goalElapsed += dt * self.active
             if self.hazards is not None:
@@ -215,7 +276,7 @@ class RoverController:
         if self.startDistanceToGoal is not None:
             self.active = self.scoreAction(position, distance)
 
-        observation = self.observe(robot, camera, lidar)
+        observation = self.observe(robot, camera)
         policy, value = self.policyAndValue(observation)
         if len(self.rollout) == ROLLOUT_ACTIONS:
             self.optimizeRollout(value)

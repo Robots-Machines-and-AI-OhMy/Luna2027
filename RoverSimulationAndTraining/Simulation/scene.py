@@ -9,11 +9,7 @@ from isaaclab_newton.renderers import NewtonWarpRendererCfg
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sensors import (
-    CameraCfg,
-    MultiMeshRayCasterCfg,
-    patterns,
-)
+from isaaclab.sensors import CameraCfg
 from isaaclab.utils import configclass
 
 
@@ -27,6 +23,10 @@ X_MIN, X_MAX = -ARENA_WIDTH / 2, ARENA_WIDTH / 2
 Y_MIN, Y_MAX = -ARENA_LENGTH / 2, ARENA_LENGTH / 2
 TERRAIN_STEP = 0.06  # Grid spacing in meters.
 TERRAIN_NX, TERRAIN_NY = 168, 134
+# Render-only flat ground around the terrain out to this distance from the arena centre (m), so the
+# camera sees ground continue toward the horizon instead of the terrain ending at the hidden walls.
+# It has no collision; the policy should treat the world as unbounded.
+VISUAL_GROUND_EXTENT = 50.0
 
 # ---------------------------------------------------------------------------
 # Competition zones (coordinate-only: no colliders, no visible markers).
@@ -92,6 +92,20 @@ CRATER_DEPTH_RANGE = (0.40, 0.50)          # meters
 OBSTACLE_GAP = 0.30       # min free space between any two obstacles (m)
 START_CLEARANCE = 0.10    # extra free space around the starting zone (m)
 EDGE_MARGIN = 0.05        # keep obstacles fully inside the arena (m)
+
+# ZED 2i with the 2.1 mm lens at its lowest settings: WVGA, 2x(672x376), 70 degrees vertical FOV
+# (rectified, square pixels: about 103 degrees horizontal), depth 0.3-20 m. The image is rendered
+# at 1/ZED_DOWNSAMPLE of WVGA with the same field of view so 64 rollout worlds fit in GPU memory.
+ZED_WVGA = (672, 376)
+ZED_DOWNSAMPLE = 4
+ZED_WIDTH, ZED_HEIGHT = ZED_WVGA[0] // ZED_DOWNSAMPLE, ZED_WVGA[1] // ZED_DOWNSAMPLE
+ZED_VERTICAL_FOV_DEG = 70.0
+ZED_FOCAL_MM = 2.1
+_ZED_V_APERTURE = 2 * ZED_FOCAL_MM * math.tan(math.radians(ZED_VERTICAL_FOV_DEG / 2))
+ZED_APERTURE_MM = (_ZED_V_APERTURE * ZED_WVGA[0] / ZED_WVGA[1], _ZED_V_APERTURE)
+ZED_MIN_DEPTH, ZED_MAX_DEPTH = 0.3, 20.0   # meters; outside this the ZED reports no depth
+ZED_PITCH_DEG = 15.0
+ZED_POSITION = (0.38, 0.0, 0.50)  # base_link frame, on top of the hopper door
 
 # Each boulder picks one of ROCK_SHAPE_COUNT distinct rock shapes at random.
 ROCK_SHAPE_COUNT = 50
@@ -222,6 +236,25 @@ def Xform "Terrain" {
             f.write("        int[] faceVertexCounts = [" + ", ".join(str(len(face)) for face in faces) + "]\n")
             f.write("        int[] faceVertexIndices = [" + ", ".join(map(str, range(len(vertices)))) + "]\n")
             f.write("    }\n")
+
+        # Flat ground beyond the terrain edge: four quads tiling a ring around the terrain rectangle,
+        # sharing its outer edge exactly (no gap, no overlap), in the flat-ground shade. No collision.
+        e, ax, ay = VISUAL_GROUND_EXTENT, -x0, -y0
+        ring = [
+            [(-e, -e, 0.0), (e, -e, 0.0), (e, -ay, 0.0), (-e, -ay, 0.0)],      # south
+            [(-e, ay, 0.0), (e, ay, 0.0), (e, e, 0.0), (-e, e, 0.0)],          # north
+            [(-e, -ay, 0.0), (-ax, -ay, 0.0), (-ax, ay, 0.0), (-e, ay, 0.0)],  # west
+            [(ax, -ay, 0.0), (e, -ay, 0.0), (e, ay, 0.0), (ax, ay, 0.0)],      # east
+        ]
+        vertices = [point for quad in ring for point in quad]
+        f.write('''    def Mesh "Surface_beyond" {
+        uniform token subdivisionScheme = "none"
+        color3f[] primvars:displayColor = [(0.1800, 0.1800, 0.1800)]
+''')
+        f.write("        point3f[] points = [" + ", ".join(f"({x:.5f}, {y:.5f}, {z:.5f})" for x, y, z in vertices) + "]\n")
+        f.write("        int[] faceVertexCounts = [4, 4, 4, 4]\n")
+        f.write("        int[] faceVertexIndices = [" + ", ".join(map(str, range(len(vertices)))) + "]\n")
+        f.write("    }\n")
         for index, top in enumerate(pieces):
             n = len(top)
             vertices = top + [(x, y, bottom) for x, y, _ in top]
@@ -430,47 +463,29 @@ class RoverSceneCfg(InteractiveSceneCfg):
     # no physical markers. This avoids giving the rover artificial
     # collision/visual localization cues.
 
-    # Pitch the front camera down 18 degrees to show terrain ahead of the wheels.
+    # ZED 2i stereo camera (2.1 mm lens) sitting on top of the hopper door, facing forward and
+    # pitched 15 degrees down. See the ZED_* constants for the view and depth parameters.
     camera = CameraCfg(
         renderer_cfg=NewtonWarpRendererCfg(use_cuda_graph=False),
         prim_path="{ENV_REGEX_NS}/Robot/Geometry/base_link/front_camera",
         update_period=0.1,
         update_latest_camera_pose=True,
-        height=120,
-        width=160,
-        data_types=["rgb"],
+        height=ZED_HEIGHT,
+        width=ZED_WIDTH,
+        data_types=["rgb", "distance_to_image_plane"],
         spawn=sim_utils.PinholeCameraCfg(
-            focal_length=20.0,
-            horizontal_aperture=20.955,
+            focal_length=ZED_FOCAL_MM,
+            horizontal_aperture=ZED_APERTURE_MM[0],
+            vertical_aperture=ZED_APERTURE_MM[1],
             clipping_range=(0.1, 100.0),
         ),
         offset=CameraCfg.OffsetCfg(
-            # The mining mesh extends 0.75 m forward of base_link.
-            pos=(0.80, 0.0, 0.24),
+            # The hopper door is the front face (top edge at x = 0.38 m, z = 0.48 m above base_link).
+            pos=ZED_POSITION,
             # Isaac Lab expects the offset quaternion in (x, y, z, w) order.
-            rot=(0.0, math.sin(math.radians(9)), 0.0, math.cos(math.radians(9))),
+            rot=(0.0, math.sin(math.radians(ZED_PITCH_DEG / 2)), 0.0, math.cos(math.radians(ZED_PITCH_DEG / 2))),
             convention="world",
         ),
-    )
-
-    # 360-degree planar LiDAR
-    lidar = MultiMeshRayCasterCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/Geometry/base_link",
-        update_period=0.1,
-        offset=MultiMeshRayCasterCfg.OffsetCfg(
-            pos=(0.0, 0.0, 0.24),
-        ),
-        ray_alignment="yaw",
-        pattern_cfg=patterns.LidarPatternCfg(
-            channels=1,
-            vertical_fov_range=(0.0, 0.0),
-            horizontal_fov_range=(-180.0, 180.0),
-            horizontal_res=1.0,
-        ),
-        # Only the shared rocks are ray targets, so other rovers never appear.
-        # A planar scan is not sufficient to reliably detect downward craters.
-        mesh_prim_paths=[],
-        debug_vis=False,
     )
 
 
@@ -495,5 +510,4 @@ def create_rover_scene(num_envs, asset_dir, seed=None):
     rocks = _boulder_cfgs(asset_dir, boulders, shapes)
     for name, rock_cfg in rocks.items():
         setattr(cfg, name, rock_cfg)
-    cfg.lidar.mesh_prim_paths = [rock.prim_path for rock in rocks.values()]
     return cfg, craters, boulders

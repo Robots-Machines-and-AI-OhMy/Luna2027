@@ -40,7 +40,7 @@ def run_simulator(sim, scene, max_steps, realtime=False, *, controller=None):
     step = 0
     wall_start = time.monotonic()
     while sim.is_running() and (max_steps == 0 or step < max_steps):
-        v, yaw_rate = controller.update(robot, scene["camera"], scene["lidar"], dt)
+        v, yaw_rate = controller.update(robot, scene["camera"], dt)
         left_speed, right_speed = differential_drive(v, yaw_rate)
         targets[:, left_ids] = torch.as_tensor(
             left_speed, device=targets.device, dtype=targets.dtype

@@ -42,6 +42,7 @@ def optimize(controller, rollout, next_value):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(controller.parameters, 0.5)
             controller.optimizer.step()
+            controller.clampLogStd()
             losses.append(loss.detach())
 
     controller.lastLoss = torch.stack(losses).mean()

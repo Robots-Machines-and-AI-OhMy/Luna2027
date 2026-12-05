@@ -90,11 +90,11 @@ def Xform "lunabot_2627"
             prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsArticulationRootAPI", "NewtonArticulationRootAPI", "PhysicsMassAPI", "NewtonMassAPI"]
         )
         {
-            double[] newton:inertia = [2.59173, 6.79596, 6.01457, -0.141812, 1.02352, 0.050353]
-            point3f physics:centerOfMass = (0.169762, -0.00404623, 0.177571)
+            double[] newton:inertia = [2.59173, 6.79596, 6.01457, -0.141812, -1.02352, -0.050353]
+            point3f physics:centerOfMass = (-0.169762, 0.00404623, 0.177571)
             float3 physics:diagonalInertia = (2.3040051, 6.297049, 6.801206)
             float physics:mass = 54.9041
-            quatf physics:principalAxes = (0.6914649, 0.7096115, 0.105816334, -0.08444405)
+            quatf physics:principalAxes = (0.7096115, 0.6914649, -0.08444405, 0.105816334)
 
             over "base_chassis_hull" (
                 prepend apiSchemas = ["PhysicsCollisionAPI", "NewtonCollisionAPI", "PhysicsMeshCollisionAPI", "NewtonMeshCollisionAPI"]

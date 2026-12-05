@@ -39,7 +39,7 @@ uv run Simulation/runRover.py --device cuda
 
 CUDA mode defaults to headless and uses the first visible GPU. The command
 prints the simulation device on startup. Use `--steps 0` or omit `--steps` to run
-until Ctrl+C. Headless mode keeps the camera and lidar active.
+until Ctrl+C. Headless mode keeps the camera active.
 
 ## Run parallel rover worlds
 
@@ -51,8 +51,7 @@ uv run Simulation/runRover.py --device cuda --num-envs 8 --steps 240
 ```
 
 All rovers start at the same coordinates and share one static arena layout.
-Each world has its own rover physics and camera, and the lidar sees only the
-shared obstacles. CPU mode supports one world per process.
+Each world has its own rover physics and camera. CPU mode supports one world per process.
 
 ## Use the visualizer
 
@@ -105,15 +104,15 @@ uv run trainRover.py --backend AIControllers.my_trainer --device cuda --num-envs
 Use `MODULE:FUNCTION` to select a function with a different name. Training
 defaults to headless. Pass `--viz newton_gl` to open the viewer. The entry point
 provides the initialized simulator and scene, including `scene["robot"]`,
-`scene["camera"]`, and `scene["lidar"]`. The backend owns the training loop,
+and `scene["camera"]`. The backend owns the training loop,
 rewards, episode resets, and checkpointing.
 
 ## Edit the simulation
 
 In `Simulation`, edit `manualController.py` for driving logic, `scene.py` for the
 robot and sensors, and `runRover.py` for the simulation loop. The controller returns
-forward speed (m/s) and yaw rate (rad/s). Camera and lidar tensors are available
-through `camera.data.output["rgb"].torch` and `lidar.data.ray_hits_w.torch`.
+forward speed (m/s) and yaw rate (rad/s). The camera models a ZED 2i: color is
+`camera.data.output["rgb"].torch` and depth (m) is `camera.data.output["distance_to_image_plane"].torch`.
 
 The simulation loads `assets/lunabot_2627/lunabot_2627.usda`, converted from
 `buildRover/lunabot_2627.urdf` and the visual/collision meshes in `buildRover/meshes/`.
