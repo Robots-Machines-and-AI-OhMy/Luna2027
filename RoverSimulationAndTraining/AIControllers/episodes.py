@@ -40,7 +40,7 @@ def sample_goals(candidates, position):
     return candidates[torch.multinomial(weights, 1).squeeze(1)]
 
 
-def reset_rovers(scene, env_ids):
+def reset_rovers(scene, env_ids, arena_offsets=None):
     robot = scene["robot"]
     data = robot.data
     scene.reset(env_ids)
@@ -53,6 +53,8 @@ def reset_rovers(scene, env_ids):
     pose[:, 5] = (yaw / 2).sin()
     pose[:, 6] = (yaw / 2).cos()
     pose[:, :3] += scene.env_origins[env_ids]
+    if arena_offsets is not None:
+        pose[:, :2] += arena_offsets
     robot.write_root_pose_to_sim_index(root_pose=pose, env_ids=env_ids)
     robot.write_root_velocity_to_sim_index(root_velocity=data.default_root_vel.torch[env_ids], env_ids=env_ids)
     robot.write_joint_state_to_sim_index(

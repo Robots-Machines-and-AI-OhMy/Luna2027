@@ -74,16 +74,17 @@ Choose `--viz newton_gl` for the viewer or `--viz none` for a headless run.
 
 These commands call the selected controller's `update()` method each simulation
 step. Add `--steps 240` for a bounded run. The `mlp` controller trains from
-128-action PPO rollouts. It samples clear goals and starts a new attempt after
-reaching a goal, hitting an obstacle, entering a crater, or taking 30 seconds.
+128-action PPO rollouts. It samples clear goals and starts a new training
+attempt after reaching a goal, hitting an obstacle, or entering a crater.
 The training log reports success rate, mean time for successful attempts,
 collisions per attempt, and crater entries per attempt.
 
-MLP training also rebuilds the arena with a new rock and crater layout every
-30,720 physics steps while retaining the policy and optimizer. Use
-`--arena-reset-steps N` to change the interval or `--arena-reset-steps 0` to
-keep one layout throughout training. `--seed` makes the sequence of layouts
-repeatable, and `--eval` uses a single layout for checkpoint comparisons.
+During PPO training, each rover has two dedicated rock and crater layouts.
+Reaching a goal earns a +10 reward bonus and switches that rover to its other
+layout. A boulder hit, wall contact, or crater entry also switches the layout
+at the end of the current action. Training uses the same set of layouts for
+the whole run. Use `--seed` to reproduce that set. Checkpoint evaluation with
+`--eval` uses a single layout and a 30-second attempt limit.
 
 Train and evaluate a checkpoint with a fixed arena and sampling seed. Use the
 same seed and step budget when comparing checkpoints.

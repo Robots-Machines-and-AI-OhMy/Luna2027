@@ -150,7 +150,7 @@ def _generate_layout(seed):
     return craters, boulders, shapes
 
 
-def _write_terrain_usd(path, craters):
+def _write_terrain_usd(path, craters, *, visual_padding=None):
     """Create a continuous ground mesh with bowl-shaped holes for the craters.
 
     The ground extends beyond the competition bounds so there is no physical
@@ -239,12 +239,16 @@ def Xform "Terrain" {
 
         # Flat ground beyond the terrain edge: four quads tiling a ring around the terrain rectangle,
         # sharing its outer edge exactly (no gap, no overlap), in the flat-ground shade. No collision.
-        e, ax, ay = VISUAL_GROUND_EXTENT, -x0, -y0
+        ax, ay = -x0, -y0
+        if visual_padding is None:
+            ex = ey = VISUAL_GROUND_EXTENT
+        else:
+            ex, ey = ax + visual_padding, ay + visual_padding
         ring = [
-            [(-e, -e, 0.0), (e, -e, 0.0), (e, -ay, 0.0), (-e, -ay, 0.0)],      # south
-            [(-e, ay, 0.0), (e, ay, 0.0), (e, e, 0.0), (-e, e, 0.0)],          # north
-            [(-e, -ay, 0.0), (-ax, -ay, 0.0), (-ax, ay, 0.0), (-e, ay, 0.0)],  # west
-            [(ax, -ay, 0.0), (e, -ay, 0.0), (e, ay, 0.0), (ax, ay, 0.0)],      # east
+            [(-ex, -ey, 0.0), (ex, -ey, 0.0), (ex, -ay, 0.0), (-ex, -ay, 0.0)],      # south
+            [(-ex, ay, 0.0), (ex, ay, 0.0), (ex, ey, 0.0), (-ex, ey, 0.0)],          # north
+            [(-ex, -ay, 0.0), (-ax, -ay, 0.0), (-ax, ay, 0.0), (-ex, ay, 0.0)],      # west
+            [(ax, -ay, 0.0), (ex, -ay, 0.0), (ex, ay, 0.0), (ax, ay, 0.0)],          # east
         ]
         vertices = [point for quad in ring for point in quad]
         f.write('''    def Mesh "Surface_beyond" {
@@ -380,22 +384,23 @@ def Xform "Rock" {{
         f.write("    }\n}\n")
 
 
-def _boulder_cfgs(asset_dir, boulders, shapes):
+def _boulder_cfgs(asset_dir, boulders, shapes, origin=(0.0, 0.0), suffix=""):
     """One static rock mesh per boulder: random shape, exact diameter and height."""
     cfgs = {}
     for i, ((x, y, diameter, height), (shape_id, yaw)) in enumerate(zip(boulders, shapes), 1):
-        usd_path = asset_dir / f"rock_{i}.usda"
+        name = f"rock_{i}{suffix}"
+        usd_path = asset_dir / f"{name}.usda"
         _write_rock_usd(usd_path, shape_id, yaw, diameter, height)
-        cfgs[f"rock_{i}"] = AssetBaseCfg(
-            prim_path=f"/World/rock_{i}",
+        cfgs[name] = AssetBaseCfg(
+            prim_path=f"/World/{name}",
             spawn=sim_utils.UsdFileCfg(usd_path=str(usd_path)),
-            init_state=AssetBaseCfg.InitialStateCfg(pos=(x, y, 0.0)),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(x + origin[0], y + origin[1], 0.0)),
         )
     return cfgs
 
 
-def _platform_wall_cfgs():
-    """Keep rovers on the terrain with shared collision-only walls."""
+def _platform_wall_cfgs(origin=(0.0, 0.0), suffix=""):
+    """Keep rovers on the terrain with collision-only walls."""
     width = TERRAIN_NX * TERRAIN_STEP
     length = TERRAIN_NY * TERRAIN_STEP
     thickness = 0.15
@@ -413,14 +418,16 @@ def _platform_wall_cfgs():
         ("platform_wall_north", (0.0, y, z), y_wall),
     )
     return {
-        name: AssetBaseCfg(
-            prim_path=f"/World/{name}",
+        f"{name}{suffix}": AssetBaseCfg(
+            prim_path=f"/World/{name}{suffix}",
             spawn=sim_utils.CuboidCfg(
                 size=size,
                 visible=False,
                 collision_props=sim_utils.CollisionPropertiesCfg(),
             ),
-            init_state=AssetBaseCfg.InitialStateCfg(pos=position),
+            init_state=AssetBaseCfg.InitialStateCfg(
+                pos=(position[0] + origin[0], position[1] + origin[1], position[2]),
+            ),
         )
         for name, position, size in walls
     }
@@ -511,3 +518,42 @@ def create_rover_scene(num_envs, asset_dir, seed=None):
     for name, rock_cfg in rocks.items():
         setattr(cfg, name, rock_cfg)
     return cfg, craters, boulders
+
+
+def create_training_scene(num_envs, asset_dir, seed):
+    """Compile two independent layouts per rover for collision-triggered resets."""
+    if seed is None:
+        seed_text = os.environ.get("ROVER_SEED")
+        seed = int(seed_text) if seed_text else random.SystemRandom().randrange(2**31)
+    print(f"[scene] training layout seed={seed}", flush=True)
+    rng = random.Random(seed)
+    cfg = RoverSceneCfg(num_envs=num_envs, env_spacing=0.0)
+    cfg.camera.spawn.clipping_range = (cfg.camera.spawn.clipping_range[0], ZED_MAX_DEPTH)
+    layouts = []
+    world_craters = []
+    columns = math.ceil(math.sqrt(2 * num_envs))
+    visual_padding = 1.0
+    # The gap between playable terrain and the nearest arena's visual border
+    # must exceed a camera ray plus the camera's offset from the rover.
+    clearance = ZED_MAX_DEPTH + ZED_POSITION[0] + visual_padding
+    spacing_x = math.ceil(TERRAIN_NX * TERRAIN_STEP + clearance)
+    spacing_y = math.ceil(TERRAIN_NY * TERRAIN_STEP + clearance)
+    for index in range(2 * num_envs):
+        origin = (index % columns * spacing_x, index // columns * spacing_y)
+        craters, boulders, shapes = _generate_layout(seed if index == 0 else rng.randrange(2**31))
+        layouts.append((origin, (*craters, *boulders)))
+        world_craters.extend((x + origin[0], y + origin[1], width, depth) for x, y, width, depth in craters)
+        suffix = "" if index == 0 else f"_arena_{index}"
+        terrain_path = asset_dir / f"arena_terrain{suffix}.usda"
+        _write_terrain_usd(terrain_path, craters, visual_padding=visual_padding)
+        setattr(cfg, f"ground{suffix}", AssetBaseCfg(
+            prim_path=f"/World/Ground{suffix}",
+            spawn=sim_utils.UsdFileCfg(usd_path=str(terrain_path)),
+            init_state=AssetBaseCfg.InitialStateCfg(pos=(*origin, 0.0)),
+        ))
+        for name, rock in _boulder_cfgs(asset_dir, boulders, shapes, origin, suffix).items():
+            setattr(cfg, name, rock)
+        if index:
+            for name, wall in _platform_wall_cfgs(origin, suffix).items():
+                setattr(cfg, name, wall)
+    return cfg, world_craters, layouts

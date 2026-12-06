@@ -4,9 +4,9 @@ from .episodes import EpisodeMetrics
 from .MLPController import RoverController as MLPRoverController
 from Simulation.scene import ZED_HEIGHT, ZED_WIDTH
 
-TOKEN_FEATURES = 64     # width of every token
-ATTENTION_HEADS = 4
-TRANSFORMER_LAYERS = 2
+TOKEN_FEATURES = 128     # width of every token
+ATTENTION_HEADS = 8
+TRANSFORMER_LAYERS = 8
 
 
 def _strided(size, layers=3):
@@ -104,7 +104,7 @@ class RoverController(MLPRoverController):
 
     def policyAndValue(self, observation):
         image, navigation = observation
-        features = self.cameraEncoder(image.float() / 255.0, navigation)
+        features = self.cameraEncoder(self.normalizeImage(image), navigation)
         # logStd is kept in range after each optimizer step (clampLogStd), as in the MLP.
         policy = torch.distributions.Normal(self.model(features), self.logStd.exp())
         return policy, self.value(features).squeeze(-1)

@@ -7,17 +7,13 @@ from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_ro
 from .ppo import ROLLOUT_ACTIONS, optimize
 from Simulation.scene import ZED_MAX_DEPTH, ZED_MIN_DEPTH
 
-''' Reward per 0.1 s decision. Balanced so a hazard-blind rover still does better driving toward the goal than idling
-to the timeout, while any hazard stays clearly worse than idling or success. Keep HAZARD_PENALTY above the largest
-discounted time penalty left in an attempt (~5.4), or crashing on purpose becomes a way to end the time penalty
-early.'''
-
 PROGRESS_WEIGHT = 2.0   # per meter closer to the goal
 SUCCESS_REWARD = 10.0
 HAZARD_PENALTY = 10.0   # boulder, crater, or wall; ends the attempt
 
 # The camera encoder ends in 32 channels pooled to 2x2.
 CAMERA_FEATURES = 128
+DEPTH_LEVELS = 32_767  # Largest positive int16 value; supports PPO's tensor indexing.
 
 # Pre-tanh action noise range: std from 0.05 to 1.
 LOG_STD_MIN, LOG_STD_MAX = -3.0, 0.0
@@ -69,14 +65,23 @@ class RoverController:
         numRovers = position.shape[0]
         self.scene = scene
         self.hazards = hazards
-        self.goalCandidates = goal_candidates(position, scene.rover_obstacles if scene is not None else obstacle_specs)
+        layouts = getattr(scene, "rover_layouts", None)
+        self.layoutOffsets = None
+        if layouts is None:
+            self.goalCandidates = goal_candidates(position, scene.rover_obstacles if scene is not None else obstacle_specs)
+        else:
+            self.layoutOffsets = position.new_tensor([origin for origin, _ in layouts])
+            self.layoutCandidates = [goal_candidates(position, obstacles) for _, obstacles in layouts]
+            self.layoutIds = torch.arange(numRovers, device=position.device)
+        self.goals = torch.empty_like(position)
         self.active = torch.ones(numRovers, dtype=torch.bool, device=position.device)
         if scene is not None:
             # Random start pose for the first attempt too; like any reset, the rovers then hold one
             # zero-command interval so the sensors see the new pose before the first scored decision.
-            position = reset_rovers(scene, torch.arange(numRovers, device=position.device))
+            self.resetAttempts(torch.arange(numRovers, device=position.device), position)
             self.active.zero_()
-        self.goals = sample_goals(self.goalCandidates, position)
+        else:
+            self.goals = sample_goals(self.goalCandidates, position)
         self.goalElapsed = position.new_zeros(numRovers)
         self.actionHazards = torch.zeros((numRovers, 3), dtype=torch.bool, device=position.device)
         self.stepsBeforeUpdate = 0
@@ -84,6 +89,22 @@ class RoverController:
         self.startDistanceToGoal = None
         self.pending = None
         self.metrics.start_arena()
+
+    def resetAttempts(self, envIds, position):
+        if self.layoutOffsets is None:
+            spawn = reset_rovers(self.scene, envIds) if self.scene is not None else position[envIds]
+            self.goals[envIds] = sample_goals(self.goalCandidates, spawn)
+            return
+
+        layoutIds = self.layoutIds[envIds]
+        offsets = self.layoutOffsets[layoutIds]
+        spawn = reset_rovers(self.scene, envIds, arena_offsets=offsets)
+        localSpawns = spawn - offsets
+        goals = torch.cat([
+            sample_goals(self.layoutCandidates[layoutId], localSpawns[index:index + 1])
+            for index, layoutId in enumerate(layoutIds.tolist())
+        ])
+        self.goals[envIds] = goals + offsets
 
     def saveCheckpoint(self, path):
         # Save all trainable modules and Adam state for resuming training.
@@ -189,27 +210,34 @@ class RoverController:
 
     def observe(self, robot, camera):
         rgb = camera.data.output["rgb"].torch.permute(0, 3, 1, 2)
-        # Depth as inverse depth (what stereo actually measures), scaled so the ZED's 0.3 m minimum is
-        # 255 and far away tends to 0. Like the ZED, too close, too far, or no surface (sky) reads 0.
+        # Store inverse depth at 15-bit precision. Invalid depth reads zero.
         depth = camera.data.output["distance_to_image_plane"].torch.permute(0, 3, 1, 2)
         valid = torch.isfinite(depth) & (depth >= ZED_MIN_DEPTH) & (depth <= ZED_MAX_DEPTH)
         inverse = torch.where(valid, ZED_MIN_DEPTH / depth.clamp(min=ZED_MIN_DEPTH), 0.0)
-        image = torch.cat((rgb, (inverse * 255).round().to(torch.uint8)), dim=1)
+        image = torch.cat((rgb.to(torch.int16), (inverse * DEPTH_LEVELS).round().to(torch.int16)), dim=1)
 
         position = robot.data.root_pos_w.torch[:, :2]
         dx, dy = (self.goals - position).unbind(dim=-1)
         yaw = robot.data.heading_w.torch
         cosYaw, sinYaw = yaw.cos(), yaw.sin()
         goal = torch.stack((dx * cosYaw + dy * sinYaw, -dx * sinYaw + dy * cosYaw), dim=-1)
-        return image, torch.cat((position, goal), dim=-1)
+        localPosition = position if self.layoutOffsets is None else position - self.layoutOffsets[self.layoutIds]
+        return image, torch.cat((localPosition, goal), dim=-1)
 
     def policyAndValue(self, observation):
         image, navigation = observation
-        features = torch.cat((self.cameraEncoder(image.float() / 255.0), navigation), dim=-1)
+        features = torch.cat((self.cameraEncoder(self.normalizeImage(image)), navigation), dim=-1)
         # logStd is kept in range after each optimizer step (clampLogStd), not here: clamping in the
         # forward pass zeroes its gradient once it reaches a bound, freezing exploration for good.
         policy = torch.distributions.Normal(self.model(features), self.logStd.exp())
         return policy, self.value(features).squeeze(-1)
+
+    @staticmethod
+    def normalizeImage(image):
+        normalized = image.float()
+        normalized[:, :3].div_(255.0)
+        normalized[:, 3:].div_(DEPTH_LEVELS)
+        return normalized
 
     @torch.no_grad()
     def clampLogStd(self):
@@ -233,16 +261,19 @@ class RoverController:
             - timePenalty
             - HAZARD_PENALTY * hazard
         )
-        timeout = (self.goalElapsed >= EPISODE_SECONDS) & self.active
-        done = success | obstacle | crater | timeout
+        # Bound attempts during checkpoint evaluation. Training ends them on events.
+        timeout = (self.goalElapsed >= EPISODE_SECONDS) & self.active & (not self.model.training)
+        done = success | hazard | timeout
         if self.pending is not None:
             self.rollout.append((*self.pending, reward, done, self.active))
         self.metrics.record(done, success, boulder, wall, crater, timeout, self.goalElapsed)
         self.actionHazards.zero_()
         envIds = done.nonzero().flatten()
         if envIds.numel():
-            spawn = reset_rovers(self.scene, envIds) if self.scene is not None else position[envIds]
-            self.goals[envIds] = sample_goals(self.goalCandidates, spawn)
+            if self.layoutOffsets is not None:
+                count = self.layoutIds.numel()
+                self.layoutIds[envIds] = (self.layoutIds[envIds] + count) % (2 * count)
+            self.resetAttempts(envIds, position)
             self.goalElapsed[envIds] = 0
         # Give reset rovers one zero-command interval to capture fresh sensors.
         return ~done if self.scene is not None else torch.ones_like(self.active)
