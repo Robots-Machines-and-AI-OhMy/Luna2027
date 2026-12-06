@@ -23,6 +23,9 @@ X_MIN, X_MAX = -ARENA_WIDTH / 2, ARENA_WIDTH / 2
 Y_MIN, Y_MAX = -ARENA_LENGTH / 2, ARENA_LENGTH / 2
 TERRAIN_STEP = 0.06  # Grid spacing in meters.
 TERRAIN_NX, TERRAIN_NY = 168, 134
+# Each crater cell is drawn as this many cells per side (2 cm), so the camera and depth see a smooth bowl. Collision
+# keeps TERRAIN_STEP: it needs a convex piece per triangle, and crater entry is judged by wheel position, not contact.
+CRATER_VISUAL_SUBDIVISIONS = 3
 # Render-only flat ground around the terrain out to this distance from the arena centre (m), so the
 # camera sees ground continue toward the horizon instead of the terrain ending at the hidden walls.
 # It has no collision; the policy should treat the world as unbounded.
@@ -95,9 +98,9 @@ EDGE_MARGIN = 0.05        # keep obstacles fully inside the arena (m)
 
 # ZED 2i with the 2.1 mm lens at its lowest settings: WVGA, 2x(672x376), 70 degrees vertical FOV
 # (rectified, square pixels: about 103 degrees horizontal), depth 0.3-20 m. The image is rendered
-# at 1/ZED_DOWNSAMPLE of WVGA with the same field of view so 64 rollout worlds fit in GPU memory.
+# at 1/ZED_DOWNSAMPLE of WVGA with the same field of view.
 ZED_WVGA = (672, 376)
-ZED_DOWNSAMPLE = 4
+ZED_DOWNSAMPLE = 2
 ZED_WIDTH, ZED_HEIGHT = ZED_WVGA[0] // ZED_DOWNSAMPLE, ZED_WVGA[1] // ZED_DOWNSAMPLE
 ZED_VERTICAL_FOV_DEG = 70.0
 ZED_FOCAL_MM = 2.1
@@ -159,27 +162,29 @@ def _write_terrain_usd(path, craters):
     step = TERRAIN_STEP
     nx, ny = TERRAIN_NX, TERRAIN_NY
     x0, y0 = -nx * step / 2, -ny * step / 2
-    points = []
-    for j in range(ny + 1):
-        y = y0 + j * step
-        for i in range(nx + 1):
-            x = x0 + i * step
-            z = 0.0
-            for cx, cy, width, depth in craters:
-                r = math.hypot(x - cx, y - cy)
-                radius = width / 2
-                if r < radius:
-                    # Smooth bowl: center -depth, lip 0 cm.
-                    t = r / radius
-                    z = min(z, -depth * (1 - t * t) ** 2)
-            points.append((x, y, z))
+
+    def surface(x, y):
+        z = 0.0
+        for cx, cy, width, depth in craters:
+            r = math.hypot(x - cx, y - cy)
+            radius = width / 2
+            if r < radius:
+                # Smooth bowl: center -depth, lip 0 cm.
+                t = r / radius
+                z = min(z, -depth * (1 - t * t) ** 2)
+        return x, y, z
+
+    points = [surface(x0 + i * step, y0 + j * step) for j in range(ny + 1) for i in range(nx + 1)]
 
     # MuJoCo uses convex hulls for ordinary mesh collision. A single hull
     # across the arena would bridge every crater. Build convex solid pieces
-    # whose upper faces exactly follow the original terrain triangles.
+    # whose upper faces follow the terrain triangles. The visible crater
+    # surface is finer (see CRATER_VISUAL_SUBDIVISIONS).
     stride = nx + 1
     bottom = min(z for _, _, z in points) - 0.10
     pieces = []
+    visible = []
+    fine = step / CRATER_VISUAL_SUBDIVISIONS
     flat = np.zeros((ny, nx), dtype=bool)
     for j in range(ny):
         for i in range(nx):
@@ -190,6 +195,12 @@ def _write_terrain_usd(path, craters):
             if not flat[j, i]:
                 pieces.append([points[k] for k in (a, b, d)])
                 pieces.append([points[k] for k in (a, d, c)])
+                for v in range(CRATER_VISUAL_SUBDIVISIONS):
+                    for u in range(CRATER_VISUAL_SUBDIVISIONS):
+                        x, y = x0 + i * step + u * fine, y0 + j * step + v * fine
+                        sw, se = surface(x, y), surface(x + fine, y)
+                        nw, ne = surface(x, y + fine), surface(x + fine, y + fine)
+                        visible += [[sw, se, ne], [sw, ne, nw]]
 
     # Merge flat cells into rectangles to keep the CPU collider count low.
     for j in range(ny):
@@ -203,14 +214,16 @@ def _write_terrain_usd(path, craters):
             while end_j < ny and flat[end_j, i:end_i].all():
                 end_j += 1
             flat[j:end_j, i:end_i] = False
-            pieces.append([points[k] for k in (
+            rectangle = [points[k] for k in (
                 j * stride + i, j * stride + end_i,
                 end_j * stride + end_i, end_j * stride + i,
-            )])
+            )]
+            pieces.append(rectangle)
+            visible.append(rectangle)
 
     # Author visible surface meshes separately from the convex physics shapes.
     surface_by_shade = {}
-    for top in pieces:
+    for top in visible:
         mean_depth = -sum(z for _, _, z in top) / len(top)
         shade_band = round(8 * min(mean_depth / CRATER_DEPTH_RANGE[0], 1.0))
         surface_by_shade.setdefault(shade_band, []).append(top)

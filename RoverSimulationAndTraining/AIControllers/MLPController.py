@@ -21,21 +21,27 @@ HAZARD_PENALTY = 10.0   # boulder, crater, or wall; ends the attempt
 # most of the way and then crashing is worth no more than crashing at once. Only gains are taken back.
 # Reaching a goal does not end the attempt: the rover is given another goal from where it stopped and keeps its map.
 
-# The camera encoder ends in 16 channels max-pooled to a 3x6 grid (rows: sky, far, near; columns: left to right).
+# The local map is built from the full 336x188 depth, but the networks get the image pooled to 168x94. Every frame of the
+# rollout is stored on the GPU and every one passes through two encoders; at full size a 64-world run overfilled 16 GB
+# and spilled into system RAM, ~20x slower.
+CAMERA_POOL = 2
+
+# The camera encoder ends in 16 channels max-pooled to a 4x7 grid (rows top to bottom, columns left to right).
 CAMERA_CHANNELS = 16
-CAMERA_GRID = (3, 6)
+CAMERA_GRID = (4, 7)
 CAMERA_FEATURES = CAMERA_CHANNELS * CAMERA_GRID[0] * CAMERA_GRID[1]
 
-# The local map window (see localmap.py) is reduced to 8 channels on an 8x8 grid, each cell 0.8 m of ground, kept in
-# place rather than pooled so the head knows where around the rover each obstacle is.
+# The local map window (see localmap.py) is reduced to 8 channels on a 32x32 grid, each cell 0.2 m of ground, kept in
+# place rather than pooled so the head knows where around the rover each obstacle is. At 0.8 m, wider than the rover's
+# clearance to anything, rovers clipped obstacles with their sides that had been in their map for seconds.
 MAP_FEATURE_CHANNELS = 8
-MAP_GRID = MAP_WINDOW // 8
+MAP_GRID = MAP_WINDOW // 4
 MAP_FEATURES = MAP_FEATURE_CHANNELS * MAP_GRID * MAP_GRID
 
-# Depth is encoded linearly from the ZED's 0.3 m minimum (255) to this distance (1); farther still reads 1, and no
+# Depth is encoded linearly from the ZED's 0.3 m minimum (1) to this distance (1/255); farther reads 1/255 too, and no
 # depth (too close, past the ZED's 20 m, or sky) reads 0 as on the real camera. The previous inverse-depth encoding
 # packed everything past ~1.5 m into a few levels, so a boulder at 2 m differed from the ground behind it by ~6 of 255;
-# linear gives ~1.8 cm per level throughout, ~20 levels for the same boulder.
+# linear keeps the same resolution throughout, and it is stored as a 16-bit float (a few mm) rather than 8-bit (1.8 cm).
 DEPTH_ENCODE_FAR = 5.0  # meters
 
 # Each side's wheels run from full reverse to full forward at this rim speed (m/s). The policy's two outputs are mixed
@@ -54,6 +60,27 @@ time, so true arena coordinates let a network learn "hazards are at (x, y) here"
 keeps position an absolute input without that shortcut; the goal is given relative to the rover, so it is unaffected.
 The hidden walls can no longer be located from position either, which suits the unbounded real-world setting.'''
 MAP_FRAME_OFFSET = 5.0  # meters; the frame origin moves up to this far along each axis
+
+# Navigation input: position (2), direction to the goal as a unit vector in the body frame (2), distance to the goal,
+# and that distance capped at GOAL_NEAR, all near unit scale. Given as a vector in meters, the goal shrank to nothing
+# just where the rover had to steer most precisely, and rovers rocked in place half a meter from it until time ran out.
+NAVIGATION_FEATURES = 6
+POSITION_SCALE = 0.1   # per meter
+DISTANCE_SCALE = 0.2   # per meter
+GOAL_NEAR = 1.0        # meters
+
+
+def navigation_features(mapPosition, goal):
+    distance = torch.linalg.vector_norm(goal, dim=-1, keepdim=True)
+    return torch.cat((
+        mapPosition * POSITION_SCALE, goal / distance.clamp_min(1e-3),
+        distance * DISTANCE_SCALE, distance.clamp(max=GOAL_NEAR) / GOAL_NEAR,
+    ), dim=-1)
+
+
+def camera_input(rgb, depth):
+    # Stored rgb (uint8) and depth (16-bit float) as one 0-1 float image
+    return torch.cat((rgb.float() / 255.0, depth.float()), dim=1)
 
 
 def _camera_encoder():
@@ -81,7 +108,7 @@ def _map_encoder():
         nn.ReLU(),
         nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
         nn.ReLU(),
-        nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
+        nn.Conv2d(32, 32, kernel_size=3, padding=1),
         nn.ReLU(),
         nn.Conv2d(32, MAP_FEATURE_CHANNELS, kernel_size=1),
         nn.ReLU(),
@@ -109,18 +136,26 @@ class RoverController:
         self.valueMapEncoder = _map_encoder().to(device)
 
         # Making a basic MLP model
-        # Takes in the camera features (color and depth), the local map features, 2 current position, 2 goal position
+        # Takes in the camera features (color and depth), the local map features, and the navigation features
         # Outputs 2 numbers corresponding to forward and turn, mixed into left and right wheel speeds (see update)
         self.model = nn.Sequential(
-            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + 2 + 2, 64),
+            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + NAVIGATION_FEATURES, 256),
             nn.ReLU(),
-            nn.Linear(64, 2),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 2),
         ).to(device)
+        # Start with near-zero outputs: otherwise the first Adam steps on this many inputs move the policy past PPO's
+        # KL limit, and updates stop after one or two of their planned steps.
+        with torch.no_grad():
+            self.model[-1].weight.mul_(0.01)
+            self.model[-1].bias.zero_()
 
         self.metrics = EpisodeMetrics(position)
 
         self.value = nn.Sequential(
-            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + 2 + 2, 64), nn.Tanh(), nn.Linear(64, 1)
+            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + NAVIGATION_FEATURES, 256), nn.Tanh(),
+            nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, 1),
         ).to(device)
         self.logStd = nn.Parameter(position.new_full((2,), -0.693147))
         # Every module, for the launchers to switch between training and evaluation
@@ -220,7 +255,7 @@ class RoverController:
         except (RuntimeError, KeyError):
             raise ValueError(
                 f"{path} is not a checkpoint of this MLP: it is a transformer checkpoint (use the transformer backend)"
-                " or predates the local map (train a new one)"
+                " or predates the 5 cm map and goal-direction input (train a new one)"
             ) from None
         self.value.load_state_dict(checkpoint["value"])
         with torch.no_grad():
@@ -238,8 +273,10 @@ class RoverController:
         depth = camera.data.output["distance_to_image_plane"].torch.permute(0, 3, 1, 2)
         valid = torch.isfinite(depth) & (depth >= ZED_MIN_DEPTH) & (depth <= ZED_MAX_DEPTH)
         nearness = 1 - (depth.clamp(ZED_MIN_DEPTH, DEPTH_ENCODE_FAR) - ZED_MIN_DEPTH) / (DEPTH_ENCODE_FAR - ZED_MIN_DEPTH)
-        encoded = torch.where(valid, 1 + 254 * nearness, 0.0)
-        image = torch.cat((rgb, encoded.round().to(torch.uint8)), dim=1)
+        encoded = torch.where(valid, (1 + 254 * nearness) / 255, 0.0)
+        # Pool for the networks: average color, and the nearest depth so small obstacles stay distinct.
+        rgb = nn.functional.avg_pool2d(rgb.float(), CAMERA_POOL).round().to(torch.uint8)
+        encoded = nn.functional.max_pool2d(encoded, CAMERA_POOL).half()
 
         position = robot.data.root_pos_w.torch[:, :2]
         yaw = robot.data.heading_w.torch
@@ -255,11 +292,11 @@ class RoverController:
         cosFrame, sinFrame = self.frameAngle.cos(), self.frameAngle.sin()
         x, y = position.unbind(dim=-1)
         mapPosition = torch.stack((x * cosFrame - y * sinFrame, x * sinFrame + y * cosFrame), dim=-1) + self.frameOffset
-        return image, localMap, torch.cat((mapPosition, goal), dim=-1)
+        return rgb, encoded, localMap, navigation_features(mapPosition, goal)
 
     def policyAndValue(self, observation):
-        image, localMap, navigation = observation
-        image = image.float() / 255.0
+        rgb, depth, localMap, navigation = observation
+        image = camera_input(rgb, depth)
         localMap = localMap.float() / 255.0
         features = torch.cat((self.cameraEncoder(image), self.mapEncoder(localMap), navigation), dim=-1)
         valueFeatures = torch.cat((self.valueEncoder(image), self.valueMapEncoder(localMap), navigation), dim=-1)
