@@ -93,6 +93,23 @@ uv run trainRover.py --backend mlp --device cpu --viz none --seed 42 --steps 200
 uv run trainRover.py --backend mlp --device cpu --viz none --seed 123 --steps 20000 --eval --load "path\to\checkpoint.pt"
 ```
 
+### Transformer controller
+
+`--backend transformer` (`AIControllers/TransformerController.py`) is the model
+to compare against the MLP. It shares the MLP's observations, rewards, attempt
+resets, PPO updates, checkpoints, and metrics; only the network differs. A
+strided conv stem cuts the RGB + depth image into a 21x12 grid of patch tokens,
+the position and goal form one more token, and two transformer layers let that
+navigation token attend over the image. Every flag above works the same way.
+
+```powershell
+uv run trainRover.py --backend transformer --device cuda --num-envs 64 --viz none --seed 42 --save transformer\rover.pt
+uv run trainRover.py --backend transformer --device cuda --viz none --seed 123 --steps 20000 --eval --load "path\to\transformer-checkpoint.pt"
+uv run viewRover.py "path\to\transformer-checkpoint.pt" --model transformer
+```
+
+Checkpoints from one controller do not load into the other.
+
 To launch your own training code, pass its module name to `trainRover.py`.
 For example, a module you add at `AIControllers/my_trainer.py` can expose a
 `train(sim, scene)` function.

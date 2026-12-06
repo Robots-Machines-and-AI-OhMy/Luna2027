@@ -12,7 +12,10 @@ from Simulation.runRover import add_simulation_arguments, open_simulation, run_s
 CONTROLLER_MODULES = {
     "random": "AIControllers.RandomController",
     "mlp": "AIControllers.MLPController",
+    "transformer": "AIControllers.TransformerController",
 }
+# Controllers trained with PPO; they share the run loop, checkpoints, and evaluation.
+TRAINABLE_BACKENDS = ("mlp", "transformer")
 DEFAULT_ARENA_RESET_STEPS = 30_720
 
 
@@ -31,7 +34,7 @@ def run_mlp(args):
             chunk = min(remaining, reset_steps) if remaining and reset_steps else remaining or reset_steps
             with open_simulation(args.device, args.num_envs, args.viz, layout_seed=layout_seed) as (sim, scene):
                 import torch
-                from AIControllers.MLPController import RoverController
+                RoverController = import_module(CONTROLLER_MODULES[args.backend]).RoverController
                 from Simulation._support.hazards import RoverHazards
 
                 hazards = RoverHazards(sim, scene.rover_craters)
@@ -75,10 +78,10 @@ def main():
         "--backend",
         required=True,
         metavar="BACKEND",
-        help="random, mlp, or MODULE[:FUNCTION] for a custom training backend.",
+        help="random, mlp, transformer, or MODULE[:FUNCTION] for a custom training backend.",
     )
     parser.add_argument("--steps", type=int, help="Stop a controller run after N steps. 0 runs until Ctrl+C.")
-    # Checkpoint flags apply to the trainable MLP controller.
+    # Checkpoint flags apply to the trainable controllers (mlp and transformer).
     parser.add_argument(
         "--save", metavar="PATH",
         help="Base path for MLP checkpoints saved every 10 PPO rollouts and on exit.",
@@ -91,15 +94,15 @@ def main():
         help=f"Generate a new MLP training arena every N physics steps (default: {DEFAULT_ARENA_RESET_STEPS:,}). 0 disables it.",
     )
     args = parser.parse_args()
-    if (args.save or args.load) and args.backend != "mlp":
-        parser.error("--save and --load require --backend mlp")
+    if (args.save or args.load) and args.backend not in TRAINABLE_BACKENDS:
+        parser.error("--save and --load require --backend mlp or transformer")
     if args.load is not None and not args.load.is_file():
         parser.error(f"checkpoint not found: {args.load.resolve()}")
     if args.eval and (not args.load or args.save):
         parser.error("--eval requires --load and cannot be combined with --save")
     if args.arena_reset_steps is not None:
-        if args.backend != "mlp" or args.eval:
-            parser.error("--arena-reset-steps applies to MLP training")
+        if args.backend not in TRAINABLE_BACKENDS or args.eval:
+            parser.error("--arena-reset-steps applies to mlp or transformer training")
         if args.arena_reset_steps < 0:
             parser.error("--arena-reset-steps must be non-negative")
     if args.seed is not None:
@@ -112,9 +115,9 @@ def main():
         if args.steps < 0:
             parser.error("--steps must be non-negative")
         if not controller_run:
-            parser.error("--steps applies to the random and mlp controllers")
+            parser.error("--steps applies to the random, mlp, and transformer controllers")
 
-    if args.backend == "mlp":
+    if args.backend in TRAINABLE_BACKENDS:
         run_mlp(args)
         return
 

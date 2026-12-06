@@ -1,4 +1,4 @@
-"""Watch a rover drive using a saved MLP checkpoint."""
+"""Watch a rover drive using a saved MLP or transformer checkpoint."""
 
 import argparse
 from pathlib import Path
@@ -10,6 +10,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="Path to a checkpoint saved by trainRover.py.")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument(
+        "--model", choices=["mlp", "transformer"], default="mlp",
+        help="Controller the checkpoint was trained with (trainRover.py --backend).",
+    )
     parser.add_argument("--steps", type=int, default=0, help="Stop after N physics steps. 0 runs until closed.")
     args = parser.parse_args()
     if not args.checkpoint.is_file():
@@ -23,7 +27,10 @@ def main():
         from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
         from isaaclab.sim import PreviewSurfaceCfg, SphereCfg
 
-        from AIControllers.MLPController import RoverController
+        if args.model == "transformer":
+            from AIControllers.TransformerController import RoverController
+        else:
+            from AIControllers.MLPController import RoverController
 
         # Newton GL draws this marker separately from the scene and its sensors.
         goalMarker = VisualizationMarkers(VisualizationMarkersCfg(
