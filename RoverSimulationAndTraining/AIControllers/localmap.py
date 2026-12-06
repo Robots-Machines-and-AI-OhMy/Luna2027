@@ -13,9 +13,9 @@ pose on the real robot); the policy only ever sees the rover-centred window.
 
 import torch
 
-MAP_CELL = 0.10            # meters per cell
+MAP_CELL = 0.05            # meters per cell
 MAP_HALF_EXTENT = 8.5      # the stored grid covers +-this many meters around the arena centre
-MAP_WINDOW = 64            # cells per side of the window given to the policy (6.4 m)
+MAP_WINDOW = 128           # cells per side of the window given to the policy (6.4 m)
 MAP_WINDOW_AHEAD = 0.8     # window centre this far ahead of the rover, so it sees 4 m ahead and 2.4 m behind
 MAP_RANGE = 5.0            # meters; farther depth is too coarse to place reliably
 HEIGHT_THRESHOLD = 0.06    # meters above or below the ground plane to count as raised or sunken
@@ -51,7 +51,8 @@ class LocalMaps:
         numRovers, height, width = depth.shape
         if self.pixels is None:
             v, u = torch.meshgrid(torch.arange(height, device=depth.device), torch.arange(width, device=depth.device), indexing="ij")
-            self.pixels = (u.reshape(-1).float(), v.reshape(-1).float())
+            # Rays leave through pixel centers, half a pixel in from each index.
+            self.pixels = (u.reshape(-1) + 0.5, v.reshape(-1) + 0.5)
         u, v = self.pixels
         K = camera.data.intrinsic_matrices.torch
         fx, fy, cx, cy = K[:, 0, 0, None], K[:, 1, 1, None], K[:, 0, 2, None], K[:, 1, 2, None]

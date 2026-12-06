@@ -2,14 +2,12 @@ import torch
 import torch.nn as nn
 from .episodes import EpisodeMetrics
 from .localmap import MAP_CHANNELS, MAP_WINDOW
-from .MLPController import RoverController as MLPRoverController
+from .MLPController import CAMERA_POOL, NAVIGATION_FEATURES, RoverController as MLPRoverController, camera_input
 from Simulation.scene import ZED_HEIGHT, ZED_WIDTH
 
 TOKEN_FEATURES = 64     # width of every token
 ATTENTION_HEADS = 4
 TRANSFORMER_LAYERS = 2
-# Navigation inputs are meters (map-frame position up to ~10 m, goal up to ~8 m away); this brings them near unit scale.
-NAVIGATION_SCALE = 0.2
 # Lower than the MLP's 3e-4: at that rate a single Adam step moved the fresh transformer's policy past PPO's KL
 # limit, so updates stopped after one or two of their planned steps.
 LEARNING_RATE = 1e-4
@@ -22,9 +20,9 @@ def _strided(size, layers=3):
     return size
 
 
-# The ZED's 168x94 image becomes a 21x12 grid of patch tokens, each covering 8x8 pixels.
-PATCH_ROWS, PATCH_COLUMNS = _strided(ZED_HEIGHT), _strided(ZED_WIDTH)
-# The 64x64 local map window becomes an 8x8 grid of map tokens, each covering 0.8 m of ground.
+# The networks' 168x94 image becomes a 21x12 grid of patch tokens, each covering 8x8 pixels.
+PATCH_ROWS, PATCH_COLUMNS = _strided(ZED_HEIGHT // CAMERA_POOL), _strided(ZED_WIDTH // CAMERA_POOL)
+# The 128x128 local map window becomes a 16x16 grid of map tokens, each covering 0.4 m of ground.
 MAP_TOKENS = _strided(MAP_WINDOW) ** 2
 
 
@@ -51,8 +49,8 @@ class ObservationTransformer(nn.Module):
             nn.Conv2d(64, TOKEN_FEATURES, kernel_size=3, stride=2, padding=1),
         )
         self.mapNorm = nn.LayerNorm(TOKEN_FEATURES)
-        # 2 current position, 2 goal position in the body frame, normalized to the same scale as the patches
-        self.navigation = nn.Linear(2 + 2, TOKEN_FEATURES)
+        # Position and goal (see navigation_features), normalized to the same scale as the patches
+        self.navigation = nn.Linear(NAVIGATION_FEATURES, TOKEN_FEATURES)
         self.navigationNorm = nn.LayerNorm(TOKEN_FEATURES)
         # Learned position of each token: the navigation token, the image patches row by row, then the map cells
         self.position = nn.Parameter(torch.zeros(1, 1 + PATCH_ROWS * PATCH_COLUMNS + MAP_TOKENS, TOKEN_FEATURES))
@@ -67,12 +65,18 @@ class ObservationTransformer(nn.Module):
         self.norm = nn.LayerNorm(TOKEN_FEATURES)
 
     def forward(self, image, localMap, navigation):
+        # Half precision (on the GPU) roughly halves the update's memory, which otherwise nearly fills 16 GB.
+        with torch.autocast(image.device.type, dtype=torch.bfloat16, enabled=image.is_cuda):
+            token = self.navigationToken(image, localMap, navigation)
+        return self.norm(token.float())
+
+    def navigationToken(self, image, localMap, navigation):
         # Center the 0-1 inputs so the stems see signed input rather than a large constant offset.
         patches = self.patchNorm(self.stem(2 * image - 1).flatten(2).transpose(1, 2))
         mapCells = self.mapNorm(self.mapStem(2 * localMap - 1).flatten(2).transpose(1, 2))
-        navigationToken = self.navigationNorm(self.navigation(navigation * NAVIGATION_SCALE))
-        tokens = torch.cat((navigationToken.unsqueeze(1), patches, mapCells), dim=1) + self.position
-        return self.norm(self.transformer(tokens)[:, 0])
+        token = self.navigationNorm(self.navigation(navigation))
+        tokens = torch.cat((token.unsqueeze(1), patches, mapCells), dim=1) + self.position
+        return self.transformer(tokens)[:, 0]
 
 
 class RoverController(MLPRoverController):
@@ -123,7 +127,7 @@ class RoverController(MLPRoverController):
         except (RuntimeError, KeyError):
             raise ValueError(
                 f"{path} is not a checkpoint of this transformer: it is an MLP checkpoint (use the mlp backend)"
-                " or predates the local map (train a new one)"
+                " or predates the 5 cm map and goal-direction input (train a new one)"
             ) from None
         self.model.load_state_dict(checkpoint["model"])
         self.value.load_state_dict(checkpoint["value"])
@@ -136,8 +140,8 @@ class RoverController(MLPRoverController):
             self.optimizer.load_state_dict(checkpoint["optimizer"])
 
     def policyAndValue(self, observation):
-        image, localMap, navigation = observation
-        image = image.float() / 255.0
+        rgb, depth, localMap, navigation = observation
+        image = camera_input(rgb, depth)
         localMap = localMap.float() / 255.0
         features = self.cameraEncoder(image, localMap, navigation)
         # logStd is kept in range after each optimizer step (clampLogStd), as in the MLP.

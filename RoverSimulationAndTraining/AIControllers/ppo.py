@@ -33,7 +33,15 @@ def optimize(controller, rollout, next_value):
         return
     if advantages.numel() > 1:
         advantages = (advantages - advantages.mean()) / advantages.std(unbiased=False).clamp_min(1e-8)
-    observations = tuple(torch.stack(field)[valid] for field in zip(*observations))
+    # One field at a time, freeing the rollout's frames as they are gathered: they take gigabytes.
+    fields = [list(field) for field in zip(*observations)]
+    del observations
+    rollout.clear()
+    observations = []
+    while fields:
+        frames = fields.pop(0)
+        observations.append(torch.cat([frame[mask] for frame, mask in zip(frames, valid)]))
+        del frames
     actions = torch.stack(actions)[valid]
     old_log_probs = torch.stack(old_log_probs)[valid]
 
