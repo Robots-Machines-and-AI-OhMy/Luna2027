@@ -77,7 +77,26 @@ step. Add `--steps 240` for a bounded run. The `mlp` controller trains from
 128-action PPO rollouts. It samples clear goals and starts a new attempt after
 reaching a goal, hitting an obstacle, entering a crater, or taking 30 seconds.
 The training log reports success rate, mean time for successful attempts,
-collisions per attempt, and crater entries per attempt.
+collisions per attempt, and crater entries per attempt. Each line ends with the
+PPO update's health: gradient steps taken out of those planned (an update stops
+early once the policy has moved too far from the one that collected the
+rollout; a new network often stops after a step or two for its first few
+updates), mean approximate KL divergence, and the share of samples past the 0.2
+clip range.
+
+The policy and value function have separate camera encoders, so the value loss
+does not shape the policy's view of obstacles. The position input is reported
+in a map frame with a random origin and heading for every attempt, so the policy
+cannot memorize where the current layout's hazards are; the goal is given
+relative to the rover. Timeouts are treated as interruptions, not endings.
+
+The camera input is RGB plus depth, encoded linearly from 0.3 m (255) to 5 m
+(1); no depth (too close, out of range, or sky) reads 0. The MLP's camera
+encoder is a strided CNN max-pooled to a 3x6 grid, so small obstacles keep their
+signal and rough position in the view. The policy's two outputs, forward and
+turn, are mixed into left and right wheel speeds of up to 1 m/s each way, so a
+full turn spins the rover in place with one side forward and the other in
+reverse (`MAX_WHEEL_SPEED` in `AIControllers/MLPController.py`).
 
 MLP training also rebuilds the arena with a new rock and crater layout every
 30,720 physics steps while retaining the policy and optimizer. Use
@@ -108,7 +127,11 @@ uv run trainRover.py --backend transformer --device cuda --viz none --seed 123 -
 uv run viewRover.py "path\to\transformer-checkpoint.pt" --model transformer
 ```
 
-Checkpoints from one controller do not load into the other.
+Checkpoints from one controller do not load into the other. MLP checkpoints
+saved before the strided camera encoder, and transformer checkpoints saved
+before the separate value encoder and token normalization, do not load.
+Transformer checkpoints from after that still load, but were trained with the
+older depth encoding and turn mapping, so expect a dip while they adapt.
 
 To launch your own training code, pass its module name to `trainRover.py`.
 For example, a module you add at `AIControllers/my_trainer.py` can expose a

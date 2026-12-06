@@ -18,13 +18,13 @@ from .manualController import RoverController
 
 
 DT = 1.0 / 120.0
+# Wheel collision radius and left/right axle spacing from lunabot_2627.urdf.
+WHEEL_RADIUS = 0.14796
+TRACK_WIDTH = 0.541191
 
 
 def differential_drive(v, yaw_rate):
-    # Wheel collision radius and left/right axle spacing from lunabot_2627.urdf.
-    radius = 0.14796
-    track_width = 0.541191
-    return (v - yaw_rate * track_width / 2) / radius, (v + yaw_rate * track_width / 2) / radius
+    return (v - yaw_rate * TRACK_WIDTH / 2) / WHEEL_RADIUS, (v + yaw_rate * TRACK_WIDTH / 2) / WHEEL_RADIUS
 
 
 def run_simulator(sim, scene, max_steps, realtime=False, *, controller=None):

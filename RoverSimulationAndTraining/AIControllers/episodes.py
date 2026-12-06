@@ -81,7 +81,7 @@ class EpisodeMetrics:
             boulder.sum(), wall.sum(), crater.sum(), timeout.sum(),
         ))
 
-    def report(self, update):
+    def report(self, update, extra=None):
         attempts, successes, time, boulders, walls, craters, timeouts = self.totals.tolist()
         attempts, successes, boulders, walls, craters, timeouts = map(
             int, (attempts, successes, boulders, walls, craters, timeouts)
@@ -98,6 +98,6 @@ class EpisodeMetrics:
         print(
             f"{label} {attempts:>5} attempts | success {share(successes)}, mean {time_text}"
             f" | boulder {share(boulders)} | wall {share(walls)} | crater {share(craters)}"
-            f" | timeout {share(timeouts)}",
+            f" | timeout {share(timeouts)}" + (f" | {extra}" if extra else ""),
             flush=True,
         )
