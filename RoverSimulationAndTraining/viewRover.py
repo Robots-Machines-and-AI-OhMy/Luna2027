@@ -59,7 +59,7 @@ def main():
         # Use the saved weights with deterministic actions and no optimizer updates.
         controller = ViewingController(robot=scene["robot"], obstacle_specs=scene.rover_obstacles)
         controller.loadCheckpoint(args.checkpoint, loadOptimizer=False)
-        for module in (controller.cameraEncoder, controller.model):
+        for module in controller.networks:
             module.eval()
 
         # Start the checkpoint viewer with an overview so distant goals are in frame.

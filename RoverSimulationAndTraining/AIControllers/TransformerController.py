@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from .episodes import EpisodeMetrics
+from .localmap import MAP_CHANNELS, MAP_WINDOW
 from .MLPController import RoverController as MLPRoverController
 from Simulation.scene import ZED_HEIGHT, ZED_WIDTH
 
@@ -23,6 +24,8 @@ def _strided(size, layers=3):
 
 # The ZED's 168x94 image becomes a 21x12 grid of patch tokens, each covering 8x8 pixels.
 PATCH_ROWS, PATCH_COLUMNS = _strided(ZED_HEIGHT), _strided(ZED_WIDTH)
+# The 64x64 local map window becomes an 8x8 grid of map tokens, each covering 0.8 m of ground.
+MAP_TOKENS = _strided(MAP_WINDOW) ** 2
 
 
 class ObservationTransformer(nn.Module):
@@ -39,11 +42,20 @@ class ObservationTransformer(nn.Module):
         # Normalize every patch token. Raw, they were ~4x the navigation token's size and over 90% the same
         # in every image, so what actually differed between images was a small part of the input.
         self.patchNorm = nn.LayerNorm(TOKEN_FEATURES)
+        # Same kind of stem over the local map window (seen, raised, sunken)
+        self.mapStem = nn.Sequential(
+            nn.Conv2d(MAP_CHANNELS, 32, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(64, TOKEN_FEATURES, kernel_size=3, stride=2, padding=1),
+        )
+        self.mapNorm = nn.LayerNorm(TOKEN_FEATURES)
         # 2 current position, 2 goal position in the body frame, normalized to the same scale as the patches
         self.navigation = nn.Linear(2 + 2, TOKEN_FEATURES)
         self.navigationNorm = nn.LayerNorm(TOKEN_FEATURES)
-        # Learned position of each token: the navigation token, then the patches row by row
-        self.position = nn.Parameter(torch.zeros(1, 1 + PATCH_ROWS * PATCH_COLUMNS, TOKEN_FEATURES))
+        # Learned position of each token: the navigation token, the image patches row by row, then the map cells
+        self.position = nn.Parameter(torch.zeros(1, 1 + PATCH_ROWS * PATCH_COLUMNS + MAP_TOKENS, TOKEN_FEATURES))
         nn.init.trunc_normal_(self.position, std=0.02)
         # Pre-norm layers train more stably at PPO's learning rate. No dropout: the rollout's
         # sampled actions must come from the same network the update evaluates.
@@ -54,21 +66,25 @@ class ObservationTransformer(nn.Module):
         self.transformer = nn.TransformerEncoder(layer, TRANSFORMER_LAYERS, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(TOKEN_FEATURES)
 
-    def forward(self, image, navigation):
-        # Center the 0-1 image so the stem sees signed input rather than a large constant offset.
+    def forward(self, image, localMap, navigation):
+        # Center the 0-1 inputs so the stems see signed input rather than a large constant offset.
         patches = self.patchNorm(self.stem(2 * image - 1).flatten(2).transpose(1, 2))
+        mapCells = self.mapNorm(self.mapStem(2 * localMap - 1).flatten(2).transpose(1, 2))
         navigationToken = self.navigationNorm(self.navigation(navigation * NAVIGATION_SCALE))
-        tokens = torch.cat((navigationToken.unsqueeze(1), patches), dim=1) + self.position
+        tokens = torch.cat((navigationToken.unsqueeze(1), patches, mapCells), dim=1) + self.position
         return self.norm(self.transformer(tokens)[:, 0])
 
 
 class RoverController(MLPRoverController):
+    # The map stem is part of each ObservationTransformer, so there is no separate map encoder.
+    CHECKPOINT_MODULES = {"camera": "cameraEncoder", "value_camera": "valueEncoder", "model": "model", "value": "value"}
+
     def __init__(self, robot, *, hazards=None, scene=None, obstacle_specs=(), **kwargs):
         position = robot.data.root_pos_w.torch[:, :2]
         device = position.device
 
         # Named cameraEncoder, model, and value like the MLP's so the launchers and the shared
-        # update code treat both alike. Here the encoder also takes the navigation input.
+        # update code treat both alike. Here the encoder also takes the local map and the navigation input.
         # As in the MLP, the value function has its own encoder so its loss does not shape the policy's features.
         self.cameraEncoder = ObservationTransformer().to(device)
         self.valueEncoder = ObservationTransformer().to(device)
@@ -84,13 +100,10 @@ class RoverController(MLPRoverController):
 
         self.value = nn.Sequential(nn.Linear(TOKEN_FEATURES, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
         self.logStd = nn.Parameter(position.new_full((2,), -0.693147))
+        self.networks = (self.cameraEncoder, self.model, self.valueEncoder, self.value)
         self.policyParameters = [*self.cameraEncoder.parameters(), *self.model.parameters(), self.logStd]
         self.valueParameters = [*self.value.parameters(), *self.valueEncoder.parameters()]
-        self.parameters = [
-            *self.cameraEncoder.parameters(),
-            *self.model.parameters(), *self.value.parameters(), self.logStd,
-            *self.valueEncoder.parameters(),
-        ]
+        self.parameters = [*self.policyParameters, *self.valueParameters]
         self.optimizer = torch.optim.Adam(self.parameters, lr=LEARNING_RATE)
 
         self.rollout = []
@@ -110,7 +123,7 @@ class RoverController(MLPRoverController):
         except (RuntimeError, KeyError):
             raise ValueError(
                 f"{path} is not a checkpoint of this transformer: it is an MLP checkpoint (use the mlp backend)"
-                " or predates the separate value encoder and token normalization (train a new one)"
+                " or predates the local map (train a new one)"
             ) from None
         self.model.load_state_dict(checkpoint["model"])
         self.value.load_state_dict(checkpoint["value"])
@@ -123,9 +136,10 @@ class RoverController(MLPRoverController):
             self.optimizer.load_state_dict(checkpoint["optimizer"])
 
     def policyAndValue(self, observation):
-        image, navigation = observation
+        image, localMap, navigation = observation
         image = image.float() / 255.0
-        features = self.cameraEncoder(image, navigation)
+        localMap = localMap.float() / 255.0
+        features = self.cameraEncoder(image, localMap, navigation)
         # logStd is kept in range after each optimizer step (clampLogStd), as in the MLP.
         policy = torch.distributions.Normal(self.model(features), self.logStd.exp())
-        return policy, self.value(self.valueEncoder(image, navigation)).squeeze(-1)
+        return policy, self.value(self.valueEncoder(image, localMap, navigation)).squeeze(-1)

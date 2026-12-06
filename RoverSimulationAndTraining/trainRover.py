@@ -45,7 +45,7 @@ def run_mlp(args):
                     if args.load:
                         controller.loadCheckpoint(args.load, loadOptimizer=not args.eval)
                     if args.eval:
-                        for module in (controller.cameraEncoder, controller.valueEncoder, controller.model, controller.value):
+                        for module in controller.networks:
                             module.eval()
                     controller.checkpointPath = args.save
                 else:

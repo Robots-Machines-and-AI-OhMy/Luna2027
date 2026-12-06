@@ -3,6 +3,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 import torch.nn as nn
+from .localmap import MAP_CHANNELS, MAP_WINDOW, LocalMaps
 from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
 from .ppo import ROLLOUT_ACTIONS, optimize
 from Simulation.runRover import TRACK_WIDTH
@@ -16,11 +17,20 @@ early.'''
 PROGRESS_WEIGHT = 2.0   # per meter closer to the goal
 SUCCESS_REWARD = 10.0
 HAZARD_PENALTY = 10.0   # boulder, crater, or wall; ends the attempt
+# A hazard also takes back the progress reward earned on the current leg (toward the current goal), so driving
+# most of the way and then crashing is worth no more than crashing at once. Only gains are taken back.
+# Reaching a goal does not end the attempt: the rover is given another goal from where it stopped and keeps its map.
 
 # The camera encoder ends in 16 channels max-pooled to a 3x6 grid (rows: sky, far, near; columns: left to right).
 CAMERA_CHANNELS = 16
 CAMERA_GRID = (3, 6)
 CAMERA_FEATURES = CAMERA_CHANNELS * CAMERA_GRID[0] * CAMERA_GRID[1]
+
+# The local map window (see localmap.py) is reduced to 8 channels on an 8x8 grid, each cell 0.8 m of ground, kept in
+# place rather than pooled so the head knows where around the rover each obstacle is.
+MAP_FEATURE_CHANNELS = 8
+MAP_GRID = MAP_WINDOW // 8
+MAP_FEATURES = MAP_FEATURE_CHANNELS * MAP_GRID * MAP_GRID
 
 # Depth is encoded linearly from the ZED's 0.3 m minimum (255) to this distance (1); farther still reads 1, and no
 # depth (too close, past the ZED's 20 m, or sky) reads 0 as on the real camera. The previous inverse-depth encoding
@@ -65,7 +75,27 @@ def _camera_encoder():
     )
 
 
+def _map_encoder():
+    return nn.Sequential(
+        nn.Conv2d(MAP_CHANNELS, 16, kernel_size=5, stride=2, padding=2),
+        nn.ReLU(),
+        nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+        nn.ReLU(),
+        nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1),
+        nn.ReLU(),
+        nn.Conv2d(32, MAP_FEATURE_CHANNELS, kernel_size=1),
+        nn.ReLU(),
+        nn.Flatten(),
+    )
+
+
 class RoverController:
+    # Checkpoint key of each network attribute
+    CHECKPOINT_MODULES = {
+        "camera": "cameraEncoder", "value_camera": "valueEncoder", "map": "mapEncoder",
+        "value_map": "valueMapEncoder", "model": "model", "value": "value",
+    }
+
     def __init__(self, robot, *, hazards=None, scene=None, obstacle_specs=(), **kwargs):
         position = robot.data.root_pos_w.torch[:, :2]
         device = position.device
@@ -75,27 +105,33 @@ class RoverController:
         # features tracked position and goal distance instead of obstacles.
         self.cameraEncoder = _camera_encoder().to(device)
         self.valueEncoder = _camera_encoder().to(device)
+        self.mapEncoder = _map_encoder().to(device)
+        self.valueMapEncoder = _map_encoder().to(device)
 
         # Making a basic MLP model
-        # Takes in the camera features (color and depth), 2 current position, 2 goal position
+        # Takes in the camera features (color and depth), the local map features, 2 current position, 2 goal position
         # Outputs 2 numbers corresponding to forward and turn, mixed into left and right wheel speeds (see update)
         self.model = nn.Sequential(
-            nn.Linear(CAMERA_FEATURES + 2 + 2, 64),
+            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + 2 + 2, 64),
             nn.ReLU(),
             nn.Linear(64, 2),
         ).to(device)
 
         self.metrics = EpisodeMetrics(position)
 
-        self.value = nn.Sequential(nn.Linear(CAMERA_FEATURES + 2 + 2, 64), nn.Tanh(), nn.Linear(64, 1)).to(device)
+        self.value = nn.Sequential(
+            nn.Linear(CAMERA_FEATURES + MAP_FEATURES + 2 + 2, 64), nn.Tanh(), nn.Linear(64, 1)
+        ).to(device)
         self.logStd = nn.Parameter(position.new_full((2,), -0.693147))
-        self.policyParameters = [*self.cameraEncoder.parameters(), *self.model.parameters(), self.logStd]
-        self.valueParameters = [*self.value.parameters(), *self.valueEncoder.parameters()]
-        self.parameters = [
-            *self.cameraEncoder.parameters(),
-            *self.model.parameters(), *self.value.parameters(), self.logStd,
-            *self.valueEncoder.parameters(),
+        # Every module, for the launchers to switch between training and evaluation
+        self.networks = (self.cameraEncoder, self.mapEncoder, self.model, self.valueEncoder, self.valueMapEncoder, self.value)
+        self.policyParameters = [
+            *self.cameraEncoder.parameters(), *self.mapEncoder.parameters(), *self.model.parameters(), self.logStd,
         ]
+        self.valueParameters = [
+            *self.value.parameters(), *self.valueEncoder.parameters(), *self.valueMapEncoder.parameters(),
+        ]
+        self.parameters = [*self.policyParameters, *self.valueParameters]
         self.optimizer = torch.optim.Adam(self.parameters, lr=3e-4)
 
         self.rollout = []
@@ -119,6 +155,10 @@ class RoverController:
             position = reset_rovers(scene, torch.arange(numRovers, device=position.device))
             self.active.zero_()
         self.goals = sample_goals(self.goalCandidates, position)
+        self.legStartDistance = torch.linalg.vector_norm(self.goals - position, dim=-1)
+        # Every rover starts with an empty map of its own: nothing is known before its camera sees it.
+        self.localMaps = LocalMaps(numRovers, position.device)
+        self.origins = scene.env_origins[:, :2] if scene is not None else position.new_zeros((numRovers, 2))
         self.frameAngle = position.new_zeros(numRovers)
         self.frameOffset = position.new_zeros((numRovers, 2))
         self.sampleMapFrames(torch.arange(numRovers, device=position.device))
@@ -142,10 +182,7 @@ class RoverController:
         path = path.with_stem(checkpointStem)
         lastLoss = None if self.lastLoss is None else float(self.lastLoss)
         checkpoint = {
-            "camera": self.cameraEncoder.state_dict(),
-            "value_camera": self.valueEncoder.state_dict(),
-            "model": self.model.state_dict(),
-            "value": self.value.state_dict(),
+            **{key: getattr(self, name).state_dict() for key, name in self.CHECKPOINT_MODULES.items()},
             "log_std": self.logStd.detach(),
             "optimizer": self.optimizer.state_dict(),
             "updates": self.optimizerUpdates,
@@ -177,11 +214,13 @@ class RoverController:
         try:
             self.cameraEncoder.load_state_dict(checkpoint["camera"])
             self.valueEncoder.load_state_dict(checkpoint["value_camera"])
+            self.mapEncoder.load_state_dict(checkpoint["map"])
+            self.valueMapEncoder.load_state_dict(checkpoint["value_map"])
             self.model.load_state_dict(checkpoint["model"])
         except (RuntimeError, KeyError):
             raise ValueError(
                 f"{path} is not a checkpoint of this MLP: it is a transformer checkpoint (use the transformer backend)"
-                " or predates the strided, max-pooled camera encoder (train a new one)"
+                " or predates the local map (train a new one)"
             ) from None
         self.value.load_state_dict(checkpoint["value"])
         with torch.no_grad():
@@ -203,21 +242,27 @@ class RoverController:
         image = torch.cat((rgb, encoded.round().to(torch.uint8)), dim=1)
 
         position = robot.data.root_pos_w.torch[:, :2]
-        dx, dy = (self.goals - position).unbind(dim=-1)
         yaw = robot.data.heading_w.torch
+        # Add this frame to each rover's own map. Rovers just reset are left out: their camera still shows the
+        # pose they were taken from.
+        self.localMaps.integrate(camera, torch.where(valid, depth, 0.0)[:, 0], self.origins, self.active)
+        localMap = self.localMaps.window(position, yaw, self.origins)
+
+        dx, dy = (self.goals - position).unbind(dim=-1)
         cosYaw, sinYaw = yaw.cos(), yaw.sin()
         goal = torch.stack((dx * cosYaw + dy * sinYaw, -dx * sinYaw + dy * cosYaw), dim=-1)
         # Position in this attempt's map frame (see MAP_FRAME_OFFSET)
         cosFrame, sinFrame = self.frameAngle.cos(), self.frameAngle.sin()
         x, y = position.unbind(dim=-1)
         mapPosition = torch.stack((x * cosFrame - y * sinFrame, x * sinFrame + y * cosFrame), dim=-1) + self.frameOffset
-        return image, torch.cat((mapPosition, goal), dim=-1)
+        return image, localMap, torch.cat((mapPosition, goal), dim=-1)
 
     def policyAndValue(self, observation):
-        image, navigation = observation
+        image, localMap, navigation = observation
         image = image.float() / 255.0
-        features = torch.cat((self.cameraEncoder(image), navigation), dim=-1)
-        valueFeatures = torch.cat((self.valueEncoder(image), navigation), dim=-1)
+        localMap = localMap.float() / 255.0
+        features = torch.cat((self.cameraEncoder(image), self.mapEncoder(localMap), navigation), dim=-1)
+        valueFeatures = torch.cat((self.valueEncoder(image), self.valueMapEncoder(localMap), navigation), dim=-1)
         # logStd is kept in range after each optimizer step (clampLogStd), not here: clamping in the
         # forward pass zeroes its gradient once it reaches a bound, freezing exploration for good.
         policy = torch.distributions.Normal(self.model(features), self.logStd.exp())
@@ -239,29 +284,41 @@ class RoverController:
 
         timePenalty = 0.1 * self.goalElapsed / (self.goalElapsed + 10.0)
         hazard = boulder | wall | crater
+        legProgress = (self.legStartDistance - distance).clamp(min=0)
         reward = (
             PROGRESS_WEIGHT * (self.startDistanceToGoal - distance)
             + SUCCESS_REWARD * success
             - timePenalty
-            - HAZARD_PENALTY * hazard
+            - (HAZARD_PENALTY + PROGRESS_WEIGHT * legProgress) * hazard
         )
-        timeout = (self.goalElapsed >= EPISODE_SECONDS) & self.active
-        done = success | obstacle | crater | timeout
+        # Success is not an ending: the rover carries on toward a new goal. Hazards end the attempt; so does
+        # spending 30 s on one goal.
+        timeout = (self.goalElapsed >= EPISODE_SECONDS) & self.active & ~success
+        done = obstacle | crater | timeout
         if self.pending is not None:
             # A timeout only interrupts the attempt; the rover could have kept going. Add the value it
             # still expected (that of the state it just acted from) so PPO does not learn that the
-            # world ends at 30 s. Hazards and success are real endings and get nothing more.
-            truncated = timeout & ~(success | obstacle | crater)
+            # world ends at 30 s. Hazards are real endings and get nothing more.
+            truncated = timeout & ~(obstacle | crater)
             reward = reward + 0.99 * truncated * self.pending[3]
             self.rollout.append((*self.pending, reward, done, self.active))
-        self.metrics.record(done, success, boulder, wall, crater, timeout, self.goalElapsed)
+        # Each goal reached or missed counts as an attempt.
+        self.metrics.record(done | success, success, boulder, wall, crater, timeout, self.goalElapsed)
         self.actionHazards.zero_()
+        envIds = success.nonzero().flatten()
+        if envIds.numel():
+            # Next goal from where the rover stopped; its map and map frame carry on.
+            self.goals[envIds] = sample_goals(self.goalCandidates, position[envIds])
+            self.legStartDistance[envIds] = torch.linalg.vector_norm(self.goals[envIds] - position[envIds], dim=-1)
+            self.goalElapsed[envIds] = 0
         envIds = done.nonzero().flatten()
         if envIds.numel():
             spawn = reset_rovers(self.scene, envIds) if self.scene is not None else position[envIds]
             self.goals[envIds] = sample_goals(self.goalCandidates, spawn)
+            self.legStartDistance[envIds] = torch.linalg.vector_norm(self.goals[envIds] - spawn, dim=-1)
             self.goalElapsed[envIds] = 0
             self.sampleMapFrames(envIds)
+            self.localMaps.clear(envIds)
         # Give reset rovers one zero-command interval to capture fresh sensors.
         return ~done if self.scene is not None else torch.ones_like(self.active)
 

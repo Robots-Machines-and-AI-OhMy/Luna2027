@@ -74,9 +74,12 @@ Choose `--viz newton_gl` for the viewer or `--viz none` for a headless run.
 
 These commands call the selected controller's `update()` method each simulation
 step. Add `--steps 240` for a bounded run. The `mlp` controller trains from
-128-action PPO rollouts. It samples clear goals and starts a new attempt after
-reaching a goal, hitting an obstacle, entering a crater, or taking 30 seconds.
-The training log reports success rate, mean time for successful attempts,
+128-action PPO rollouts. It samples clear goals; a rover that reaches one is
+given the next from where it stopped and keeps driving. It respawns after
+hitting an obstacle, entering a crater, or spending 30 seconds on one goal, and a
+hazard also takes back the progress reward earned toward the current goal. Each
+goal reached or missed counts as one attempt in the training log, which reports
+success rate, mean time for successful attempts,
 collisions per attempt, and crater entries per attempt. Each line ends with the
 PPO update's health: gradient steps taken out of those planned (an update stops
 early once the policy has moved too far from the one that collected the
@@ -89,6 +92,14 @@ does not shape the policy's view of obstacles. The position input is reported
 in a map frame with a random origin and heading for every attempt, so the policy
 cannot memorize where the current layout's hazards are; the goal is given
 relative to the rover. Timeouts are treated as interruptions, not endings.
+
+Each rover also builds its own local map (`AIControllers/localmap.py`) from its
+depth camera: every frame is projected into a 10 cm top-down grid of seen ground,
+raised points (boulders), and sunken points (craters). Maps are never shared and
+start empty at every spawn, so a rover knows only what its camera has shown it
+since then. The policy receives a 6.4 m window of the map turned to the rover's
+heading (4 m ahead, 2.4 m behind), so obstacles that have left the camera's view,
+beside the body or under the front wheels, are still known.
 
 The camera input is RGB plus depth, encoded linearly from 0.3 m (255) to 5 m
 (1); no depth (too close, out of range, or sky) reads 0. The MLP's camera
@@ -118,8 +129,9 @@ uv run trainRover.py --backend mlp --device cpu --viz none --seed 123 --steps 20
 to compare against the MLP. It shares the MLP's observations, rewards, attempt
 resets, PPO updates, checkpoints, and metrics; only the network differs. A
 strided conv stem cuts the RGB + depth image into a 21x12 grid of patch tokens,
-the position and goal form one more token, and two transformer layers let that
-navigation token attend over the image. Every flag above works the same way.
+the local map window becomes 8x8 map tokens, the position and goal form one
+more token, and two transformer layers let that navigation token attend over
+the image and the map. Every flag above works the same way.
 
 ```powershell
 uv run trainRover.py --backend transformer --device cuda --num-envs 64 --viz none --seed 42 --save transformer\rover.pt
@@ -127,11 +139,8 @@ uv run trainRover.py --backend transformer --device cuda --viz none --seed 123 -
 uv run viewRover.py "path\to\transformer-checkpoint.pt" --model transformer
 ```
 
-Checkpoints from one controller do not load into the other. MLP checkpoints
-saved before the strided camera encoder, and transformer checkpoints saved
-before the separate value encoder and token normalization, do not load.
-Transformer checkpoints from after that still load, but were trained with the
-older depth encoding and turn mapping, so expect a dip while they adapt.
+Checkpoints from one controller do not load into the other, and checkpoints of
+either saved before the local map do not load.
 
 To launch your own training code, pass its module name to `trainRover.py`.
 For example, a module you add at `AIControllers/my_trainer.py` can expose a
