@@ -1,6 +1,7 @@
 """Watch a rover drive using a saved MLP or transformer checkpoint."""
 
 import argparse
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from Simulation.runRover import open_simulation, run_simulator
@@ -15,14 +16,27 @@ def main():
         help="Controller the checkpoint was trained with (trainRover.py --backend).",
     )
     parser.add_argument("--steps", type=int, default=0, help="Stop after N physics steps. 0 runs until closed.")
+    parser.add_argument(
+        "--record", type=Path, metavar="PATH",
+        help="Save a 1080p MP4 of the viewer window until it closes or --steps is reached.",
+    )
     args = parser.parse_args()
     if not args.checkpoint.is_file():
         parser.error(f"checkpoint not found: {args.checkpoint}")
     if args.steps < 0:
         parser.error("--steps must be non-negative")
+    windowOptions = {}
+    if args.record:
+        if args.record.suffix.lower() != ".mp4":
+            parser.error("--record path must end in .mp4")
+        if args.record.exists():
+            parser.error(f"recording already exists: {args.record}")
+        from Simulation._support.recording import VIDEO_SIZE, VideoRecorder
+
+        windowOptions["window_size"] = VIDEO_SIZE
 
     # Let the simulator configure CPU or CUDA before importing PyTorch and the controller.
-    with open_simulation(args.device, num_envs=1, viz="newton_gl") as (sim, scene):
+    with open_simulation(args.device, num_envs=1, viz="newton_gl", **windowOptions) as (sim, scene):
         import torch
         from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
         from isaaclab.sim import PreviewSurfaceCfg, SphereCfg
@@ -43,12 +57,16 @@ def main():
             },
         ))
 
+        recorder = None
+
         class ViewingController(RoverController):
             def showGoal(self):
                 height = self.goals.new_full((self.goals.shape[0], 1), 0.35)
                 goalMarker.visualize(translations=torch.cat((self.goals, height), dim=-1))
 
             def update(self, robot, camera, dt):
+                if recorder is not None:
+                    recorder.update()
                 # Goals can change when the policy chooses its next command.
                 choosingCommand = self.stepsBeforeUpdate == 0
                 command = super().update(robot, camera, dt)
@@ -63,9 +81,15 @@ def main():
             module.eval()
 
         # Start the checkpoint viewer with an overview so distant goals are in frame.
-        sim.visualizers[0].set_camera_view(eye=(0.0, -5.5, 12.0), target=(0.0, 0.0, 0.0))
+        # Recordings start closer so the arena fills the shot.
+        eye, target = ((0.0, -4.6, 4.2), (0.0, -0.4, 0.0)) if args.record else ((0.0, -5.5, 12.0), (0.0, 0.0, 0.0))
+        sim.visualizers[0].set_camera_view(eye=eye, target=target)
         controller.showGoal()
-        with torch.no_grad():
+        # Ctrl+C or closing the window still finishes the video file.
+        with suppress(KeyboardInterrupt), ExitStack() as cleanup, torch.no_grad():
+            if args.record:
+                recorder = VideoRecorder(args.record, sim)
+                cleanup.callback(recorder.close)
             run_simulator(sim, scene, args.steps, realtime=True, controller=controller)
 
 

@@ -78,12 +78,12 @@ def validate_simulation_arguments(parser, args):
 
 
 @contextmanager
-def open_simulation(device, num_envs, viz=None, *, layout_seed=None):
+def open_simulation(device, num_envs, viz=None, *, layout_seed=None, window_size=(1100, 720)):
     with TemporaryDirectory(prefix="luna-arena-") as asset_dir:
-        yield from _open_simulation(device, num_envs, viz, layout_seed, Path(asset_dir))
+        yield from _open_simulation(device, num_envs, viz, layout_seed, Path(asset_dir), window_size)
 
 
-def _open_simulation(device, num_envs, viz, layout_seed, asset_dir):
+def _open_simulation(device, num_envs, viz, layout_seed, asset_dir, window_size):
     device = configure_runtime(device)
     cpu = device == "cpu"
     viz = viz or ("newton_gl" if cpu else "none")
@@ -124,7 +124,7 @@ def _open_simulation(device, num_envs, viz, layout_seed, asset_dir):
             prepare_software_opengl()
         sim_cfg.visualizer_cfgs = [VisualizerCfg(
             backend=NewtonGLBackendCfg(enable_shadows=False, enable_picking=False),
-            window=WindowCfg(size=(1100, 720), fps=30),
+            window=WindowCfg(size=window_size, fps=30),
             cameras=[
                 PerspectiveCameraCfg(eye=(1.8, -2.4, 1.5), lookat=(0.0, 0.0, 0.1)),
                 SceneCameraCfg(prim_path=scene_cfg.camera.prim_path),

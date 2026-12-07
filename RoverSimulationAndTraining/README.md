@@ -142,6 +142,18 @@ uv run trainRover.py --backend transformer --device cuda --viz none --seed 123 -
 uv run viewRover.py "path\to\transformer-checkpoint.pt" --model transformer
 ```
 
+### Record a video
+
+Add `--record` to `viewRover.py` to save what the viewer shows as a 1080p MP4.
+The viewer's side panel is left out, and moving the camera moves the shot. The
+recording ends when you close the window, press Ctrl+C, or reach `--steps` (120
+per second of video). To repeat an arena, set `ROVER_SEED` to the layout seed
+printed at startup; the goals will still differ.
+
+```powershell
+uv run viewRover.py "path\to\checkpoint.pt" --device cuda --record rover.mp4
+```
+
 Checkpoints from one controller do not load into the other, and checkpoints of
 either saved before the 5 cm map and goal-direction input do not load.
 
