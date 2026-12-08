@@ -4,14 +4,14 @@ import argparse
 from pathlib import Path
 
 from Simulation.runRover import run
-from Simulation._support.recording import VideoRecorder
+from Simulation._support.recording import VIDEO_SIZE, VideoRecorder
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("checkpoint", type=Path, help="GRU or feed-forward MLP checkpoint.")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    parser.add_argument("--record", type=Path, metavar="PATH", help="Record the viewer to a 1080p MP4")
+    parser.add_argument("--record", type=Path, metavar="PATH", help=f"Record the viewer to a {VIDEO_SIZE[1]}p MP4")
     args = parser.parse_args()
     if not args.checkpoint.is_file():
         parser.error(f"Checkpoint not found: {args.checkpoint}")

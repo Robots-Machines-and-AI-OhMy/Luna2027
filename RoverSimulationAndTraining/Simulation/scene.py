@@ -13,7 +13,7 @@ from ._arena_assets import TERRAIN_NX, TERRAIN_NY, TERRAIN_STEP
 
 
 ROVER_USD = Path(__file__).with_name("assets") / "lunabot_2627" / "lunabot_2627.usda"
-ZED_WIDTH, ZED_HEIGHT = 336, 188
+ZED_WIDTH, ZED_HEIGHT = 672, 376
 ZED_FOCAL_MM = 2.1
 ZED_PITCH_DEG = 15
 ZED_POSITION = (0.38, 0.0, 0.50)
@@ -55,7 +55,7 @@ class RoverSceneCfg(InteractiveSceneCfg):
             focal_length=ZED_FOCAL_MM,
             horizontal_aperture=ZED_APERTURE_MM[0],
             vertical_aperture=ZED_APERTURE_MM[1],
-            clipping_range=(0.1, 20.0),
+            clipping_range=(0.1, 100.0),
         ),
         offset=CameraCfg.OffsetCfg(
             pos=ZED_POSITION,

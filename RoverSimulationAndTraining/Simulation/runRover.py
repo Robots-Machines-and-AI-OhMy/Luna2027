@@ -1,4 +1,4 @@
-﻿from contextlib import ExitStack, contextmanager
+﻿from contextlib import ExitStack, contextmanager, suppress
 from itertools import count
 from pathlib import Path
 import random
@@ -13,7 +13,8 @@ from ._support.runtime import configure_runtime
 PHYSICS_HZ = 120
 DT = 1 / PHYSICS_HZ
 ACTION_STEPS = 12
-ARENA_SECONDS = 120
+ACTION_SECONDS = ACTION_STEPS * DT
+ARENA_SECONDS = 256
 ARENA_STEPS = ARENA_SECONDS * PHYSICS_HZ
 WHEEL_RADIUS = 0.14796
 
@@ -97,21 +98,15 @@ def drive(sim, scene, controller, realtime=False, show_goals=None):
             steps += 1
             if realtime:
                 time.sleep(max(0, started + steps * DT - time.monotonic()))
-        reset_ids = controller.finish_action()
+        goals_changed = controller.finish_action()
+        if goals_changed and show_goals is not None:
+            show_goals()
         if controller.training and steps == ARENA_STEPS:
-            controller.finish_rollout(camera)
             return sim.is_running()
-        if len(reset_ids):
-            controller.reset_episodes(reset_ids)
-            if show_goals is not None:
-                show_goals()
-            # Refresh observations at the new pose before the next policy action.
-            sim.forward()
-            camera.update(0, force_recompute=True)
     return False
 
 
-def run(device, num_envs, viz, load=None, save=None, training=True, recorder=None):
+def run(device, num_envs, viz, load=None, save=None, training=True, recorder=None, *, gru=True):
     if training:
         viz = "none"
     device = configure_runtime(device)
@@ -130,12 +125,11 @@ def run(device, num_envs, viz, load=None, save=None, training=True, recorder=Non
                     device, arena, rocks, num_envs, viz, overview=not training, recorder=recorder,
                 ))
                 obstacles = (*craters, *rocks)
-                hazards = RoverHazards(sim, craters)
+                hazards = RoverHazards(sim, craters) if training else None
                 if controller is None:
-                    rover = RoverController(scene, obstacles, hazards, training=training, save_path=save)
-                    if checkpoint is not None:
-                        rover.load(checkpoint)
-                    controller = rover
+                    controller = RoverController(
+                        scene, obstacles, hazards, training=training, save_path=save, checkpoint=checkpoint, gru=gru,
+                    )
                 else:
                     controller.attach(scene, obstacles, hazards)
 
@@ -160,8 +154,14 @@ def run(device, num_envs, viz, load=None, save=None, training=True, recorder=Non
                     show_goals()
 
                 sim.forward()
-                scene["camera"].update(0.1, force_recompute=True)
-                if not drive(sim, scene, controller, realtime=viz == "newton_gl", show_goals=show_goals):
+                camera = scene["camera"]
+                camera.update(ACTION_SECONDS, force_recompute=True)
+                keep_running = False
+                with suppress(KeyboardInterrupt):
+                    keep_running = drive(sim, scene, controller, realtime=viz == "newton_gl", show_goals=show_goals)
+                if training:
+                    controller.finish_rollout(camera)
+                if not keep_running:
                     break
             print(f"Regenerating arena after {ARENA_STEPS * DT:g} simulated seconds", flush=True)
     except KeyboardInterrupt:

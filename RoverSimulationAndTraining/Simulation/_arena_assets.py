@@ -11,9 +11,9 @@ X_MIN, X_MAX = -ARENA_WIDTH / 2, ARENA_WIDTH / 2
 Y_MIN, Y_MAX = -ARENA_LENGTH / 2, ARENA_LENGTH / 2
 TERRAIN_STEP = 0.06  # Base grid spacing in meters.
 TERRAIN_NX, TERRAIN_NY = 168, 134
-# Keep the camera's 2 cm crater surface and use 12 cm cells for collision.
-CRATER_VISUAL_SUBDIVISIONS = 3
-COLLISION_GRID_STRIDE = 2
+# The 6 cm grid is used for collision. Subdivide visible crater cells to 1 cm.
+CRATER_VISUAL_SUBDIVISIONS = 6
+VISUAL_GROUND_EXTENT = 50.0  # Render-only ground extends past the collision boundary.
 START_ZONE_SIZE = 2.00         # 2 m x 2 m, bottom-left corner
 START_ZONE = (X_MIN, X_MIN + START_ZONE_SIZE, Y_MIN, Y_MIN + START_ZONE_SIZE)
 
@@ -86,15 +86,10 @@ def _write_terrain_usd(path, craters):
         return x, y, z
 
     visible = _terrain_faces(surface, x0, y0, step, step, nx, ny, CRATER_VISUAL_SUBDIVISIONS)
-    # Each coarse triangle becomes one convex collision solid.
-    collision_nx = math.ceil(nx / COLLISION_GRID_STRIDE)
-    collision_ny = math.ceil(ny / COLLISION_GRID_STRIDE)
-    pieces = _terrain_faces(
-        surface, x0, y0, nx * step / collision_nx, ny * step / collision_ny,
-        collision_nx, collision_ny, 1,
-    )
+    # Each collision triangle becomes one convex solid.
+    pieces = _terrain_faces(surface, x0, y0, step, step, nx, ny, 1)
     bottom = -max((depth for _, _, _, depth in craters), default=0.0) - 0.10
-    _write_terrain_meshes(path, visible, pieces, bottom, -x0, -y0, 1.0)
+    _write_terrain_meshes(path, visible, pieces, bottom, -x0, -y0)
 
 
 def _terrain_faces(surface, x0, y0, step_x, step_y, nx, ny, subdivisions):
@@ -179,19 +174,19 @@ def write_surface(file, name, faces, shade):
     write_mesh(file, name, points, indices, color=(shade, shade, shade))
 
 
-def _write_terrain_meshes(path, visible, pieces, bottom, ax, ay, visual_padding):
+def _write_terrain_meshes(path, visible, pieces, bottom, ax, ay):
     surface_by_shade = {}
     for face in visible:
         depth = -sum(z for _, _, z in face) / len(face)
         band = round(8 * min(depth / CRATER_DEPTH_RANGE[0], 1.0))
         surface_by_shade.setdefault(band, []).append(face)
 
-    ex, ey = ax + visual_padding, ay + visual_padding
+    e = VISUAL_GROUND_EXTENT
     ring = [
-        [(-ex, -ey, 0), (ex, -ey, 0), (ex, -ay, 0), (-ex, -ay, 0)],
-        [(-ex, ay, 0), (ex, ay, 0), (ex, ey, 0), (-ex, ey, 0)],
-        [(-ex, -ay, 0), (-ax, -ay, 0), (-ax, ay, 0), (-ex, ay, 0)],
-        [(ax, -ay, 0), (ex, -ay, 0), (ex, ay, 0), (ax, ay, 0)],
+        [(-e, -e, 0), (e, -e, 0), (e, -ay, 0), (-e, -ay, 0)],
+        [(-e, ay, 0), (e, ay, 0), (e, e, 0), (-e, e, 0)],
+        [(-e, -ay, 0), (-ax, -ay, 0), (-ax, ay, 0), (-e, ay, 0)],
+        [(ax, -ay, 0), (e, -ay, 0), (e, ay, 0), (ax, ay, 0)],
     ]
     with path.open("w", encoding="utf-8") as file:
         file.write(usd_header("Terrain"))

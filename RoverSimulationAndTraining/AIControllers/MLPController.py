@@ -1,7 +1,13 @@
 ﻿import torch
 
-from .episodes import goal_candidates, reset_rovers, sample_goal
-from .policy import Policy, observe, train_ppo
+from Simulation.runRover import ACTION_SECONDS
+from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
+from .policy import CAMERA_IMAGE_SIZE, FEATURE_SIZE, LEGACY_IMAGE_SIZE, Policy, RecurrentPolicy, observe, train_ppo
+
+
+PROGRESS_WEIGHT = 2.0
+SUCCESS_REWARD = 10.0
+HAZARD_PENALTY = 10.0
 
 
 def load_checkpoint(path):
@@ -15,18 +21,29 @@ def load_checkpoint(path):
 
 
 class RoverController:
-    def __init__(self, scene, obstacles, hazards, training=True, save_path=None):
+    def __init__(self, scene, obstacles, hazards, training=True, save_path=None, checkpoint=None, gru=True):
         self.training = training
         self.save_path = save_path
         position = scene["robot"].data.root_pos_w.torch[:, :2]
         self.goals = torch.empty_like(position)
-        self.model = Policy().to(position.device)
+        self.image_size = CAMERA_IMAGE_SIZE if checkpoint is None else checkpoint.get("image_size", LEGACY_IMAGE_SIZE)
+        self.camera_encoder = checkpoint is None or checkpoint.get("camera_encoder", False)
+        self.recurrent = gru if checkpoint is None else checkpoint.get("gru", False)
+        self.separate_critic = self.recurrent and (checkpoint is None or checkpoint.get("separate_critic", False))
+        policy = RecurrentPolicy if self.recurrent else Policy
+        self.model = policy(
+            self.image_size, camera_encoder=self.camera_encoder, separate_critic=self.separate_critic,
+        ).to(position.device)
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=0.0003)
         self.rollout = []
         self.updates = 0
-        self.period_attempts = self.period_successes = 0
-        self.active = torch.zeros(len(position), device=position.device, dtype=torch.bool)
-        self.hit = torch.zeros_like(self.active)
+        self.metrics = EpisodeMetrics(position)
+        self.active = position.new_zeros(len(position), dtype=torch.bool)
+        self.action_hazards = position.new_zeros((len(position), 3), dtype=torch.bool)
+        self.goal_actions = position.new_zeros(len(position), dtype=torch.long)
+        self.leg_start_distance = position.new_zeros(len(position))
+        if checkpoint is not None:
+            self.load(checkpoint)
         self.attach(scene, obstacles, hazards)
 
     def attach(self, scene, obstacles, hazards):
@@ -34,66 +51,127 @@ class RoverController:
         self.hazards = hazards
         self.robot = scene["robot"]
         self.goal_candidates = goal_candidates(self.goals, obstacles)
-        self.reset_episodes(torch.arange(len(self.goals), device=self.goals.device))
+        ids = torch.arange(len(self.goals), device=self.goals.device)
+        position = self.robot.data.root_pos_w.torch[:, :2]
+        if self.training:
+            position = reset_rovers(self.scene, ids)
+        self.assign_goals(ids, position)
+        # Training spawns wait one decision for the camera to see the new pose.
+        self.active.fill_(not self.training)
+        self.action_hazards.zero_()
+        self.hidden = position.new_zeros((len(position), FEATURE_SIZE)) if self.recurrent else None
+        self.previous_pose = None
+        self.metrics.start_arena()
 
-    def reset_episodes(self, ids):
-        positions = reset_rovers(self.scene, ids)
-        self.goals[ids] = torch.stack([sample_goal(self.goal_candidates, position) for position in positions])
-        self.active[ids] = True
-        self.hit[ids] = False
+    def assign_goals(self, ids, positions):
+        goals = sample_goals(self.goal_candidates, positions)
+        self.goals[ids] = goals
+        self.leg_start_distance[ids] = torch.linalg.vector_norm(goals - positions, dim=1)
+        self.goal_actions[ids] = 0
 
     def check_hazards(self):
-        self.hit |= self.hazards.sample() & self.active
+        if self.hazards is not None:
+            self.action_hazards |= self.hazards.sample()
 
     @torch.no_grad()
     def finish_action(self):
-        distance = torch.linalg.vector_norm(self.goals - self.robot.data.root_pos_w.torch[:, :2], dim=1)
-        success = (distance < 0.2) & self.active & ~self.hit
-        done = success | self.hit
-        if self.training:
-            observation, action, log_prob, value, old_distance = self.pending
-            reward = 2 * (old_distance - distance) + 10 * success - 10 * self.hit - 0.01
-            self.rollout.append((observation, action, log_prob, value, reward, done, self.active))
+        position = self.robot.data.root_pos_w.torch[:, :2]
+        distance = torch.linalg.vector_norm(self.goals - position, dim=1)
+        reached = (distance <= 0.2) & self.active
+        if not self.training:
+            ids = reached.nonzero().flatten()
+            if len(ids):
+                self.assign_goals(ids, position[ids])
+            return bool(len(ids))
+
+        self.goal_actions += self.active
+        elapsed = self.goal_actions * ACTION_SECONDS
+        boulder, crater, wall = (self.action_hazards & self.active[:, None]).unbind(dim=1)
+        hazard = boulder | crater | wall
+        success = reached & ~hazard
+        timeout = (elapsed >= EPISODE_SECONDS) & self.active & ~success
+        done = hazard | timeout
+        observation, action, log_prob, value, old_distance = self.pending
+        leg_progress = (self.leg_start_distance - distance).clamp_min(0)
+        reward = (
+            PROGRESS_WEIGHT * (old_distance - distance)
+            + SUCCESS_REWARD * success
+            - 0.1 * elapsed / (elapsed + 10.0)
+            - (HAZARD_PENALTY + PROGRESS_WEIGHT * leg_progress) * hazard
+        )
+        # Timeouts truncate a leg. Hazards end it without a value bootstrap.
+        reward = reward + 0.99 * (timeout & ~hazard) * value
+        self.rollout.append((observation, action, log_prob, value, reward, done, self.active))
+        self.metrics.record(done | success, success)
+        self.action_hazards.zero_()
+
+        ids = success.nonzero().flatten()
+        if len(ids):
+            self.assign_goals(ids, position[ids])
         ids = done.nonzero().flatten()
         if len(ids):
-            self.period_attempts += len(ids)
-            self.period_successes += int(success.sum())
-        # The rollout retains the active mask from before the terminal transition.
-        self.active = self.active & ~done
-        self.hit.zero_()
-        return ids
+            self.assign_goals(ids, reset_rovers(self.scene, ids))
+        self.active = ~done
+        if self.recurrent:
+            self.hidden = self.hidden * self.active[:, None]
+        return False
 
     def optimize_rollout(self, next_value):
         with torch.enable_grad():
             train_ppo(self.model, self.optimizer, self.rollout, next_value)
         self.rollout.clear()
         self.updates += 1
-        if self.updates % 10 == 0:
-            attempts, successes = self.period_attempts, self.period_successes
-            rate = f"{successes / attempts:.1%}" if attempts else "n/a"
-            print(f"PPO update {self.updates} | Recent success {successes}/{attempts} ({rate})", flush=True)
-            self.period_attempts = self.period_successes = 0
-            if self.save_path:
-                self.save(self.save_path)
+        self.metrics.report(self.updates)
+        if self.save_path and self.updates % 10 == 0:
+            self.save(self.save_path)
 
     @torch.no_grad()
     def finish_rollout(self, camera):
         if self.rollout:
             # Bootstrap unfinished attempts from the last observation on this terrain.
-            _, next_value = self.model(observe(self.robot, camera, self.goals))
+            observation, _ = self.observation(camera)
+            _, next_value, _ = self.predict(observation)
             self.optimize_rollout(next_value)
+
+    def observation(self, camera):
+        observation = observe(self.robot, camera, self.goals, self.image_size, camera_encoder=self.camera_encoder)
+        if not self.recurrent:
+            return observation, None
+
+        yaw = self.robot.data.heading_w.torch
+        pose = torch.cat((self.robot.data.root_pos_w.torch[:, :2], yaw[:, None]), dim=1)
+        previous = pose if self.previous_pose is None else self.previous_pose
+        dx, dy, dyaw = (pose - previous).unbind(dim=1)
+        cos_yaw, sin_yaw = yaw.cos(), yaw.sin()
+        motion = torch.stack((
+            dx * cos_yaw + dy * sin_yaw,
+            -dx * sin_yaw + dy * cos_yaw,
+            torch.atan2(dyaw.sin(), dyaw.cos()),
+        ), dim=1)
+        return torch.cat((observation, motion.to(observation.dtype) * self.active[:, None]), dim=1), pose
+
+    def predict(self, observation):
+        if self.recurrent:
+            return self.model(observation, self.hidden, self.active)
+        return (*self.model(observation), None)
 
     @torch.no_grad()
     def choose_action(self, camera):
-        observation = observe(self.robot, camera, self.goals)
-        distribution, value = self.model(observation)
+        observation, pose = self.observation(camera)
+        distribution, value, hidden = self.predict(observation)
         if len(self.rollout) == 128:
             self.optimize_rollout(value)
-            distribution, value = self.model(observation)
+            distribution, value, hidden = self.predict(observation)
 
-        action = distribution.sample() if self.training else distribution.mean
-        distance = torch.linalg.vector_norm(self.goals - self.robot.data.root_pos_w.torch[:, :2], dim=1)
-        self.pending = (observation, action, distribution.log_prob(action).sum(dim=1), value, distance)
+        if self.training:
+            action = distribution.sample()
+            distance = torch.linalg.vector_norm(self.goals - self.robot.data.root_pos_w.torch[:, :2], dim=1)
+            inputs = (observation, self.hidden) if self.recurrent else observation
+            self.pending = (inputs, action, distribution.log_prob(action).sum(dim=1), value, distance)
+        else:
+            action = distribution.mean
+        self.hidden = hidden
+        self.previous_pose = pose
         return (action.tanh() * self.active[:, None]).unbind(dim=1)
 
     def save(self, path):
@@ -104,6 +182,10 @@ class RoverController:
             "optimizer": self.optimizer.state_dict(),
             "updates": self.updates,
             "format": "rgb_depth_mlp",
+            "image_size": self.image_size,
+            "camera_encoder": self.camera_encoder,
+            "gru": self.recurrent,
+            "separate_critic": self.separate_critic,
         }, temporary)
         temporary.replace(path)
         print(f"Saved {path}", flush=True)

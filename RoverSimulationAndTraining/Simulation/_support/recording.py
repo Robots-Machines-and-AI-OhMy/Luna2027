@@ -1,7 +1,7 @@
 from contextlib import ExitStack
 
 
-VIDEO_SIZE = (1920, 1080)
+VIDEO_SIZE = (2560, 1440)
 VIDEO_FPS = 30
 
 

@@ -14,7 +14,9 @@ def main():
     parser.add_argument("--viz", choices=["none"], default="none",
                         help="Training is headless. Use viewRover.py to visualize a checkpoint.")
     parser.add_argument("--save", type=Path)
-    parser.add_argument("--load", type=Path)
+    parser.add_argument("--gru", action=argparse.BooleanOptionalAction, default=True,
+                        help="Use GRU memory for a new model (default).")
+    parser.add_argument("--load", type=Path, help="Resume with the architecture saved in the checkpoint.")
     args = parser.parse_args()
     if args.num_envs < 1:
         parser.error("--num-envs must be positive")
@@ -23,7 +25,7 @@ def main():
     if args.load and not args.load.is_file():
         parser.error(f"Checkpoint not found: {args.load}")
 
-    run(args.device, args.num_envs, args.viz, load=args.load, save=args.save)
+    run(args.device, args.num_envs, args.viz, load=args.load, save=args.save, gru=args.gru)
 
 
 if __name__ == "__main__":
