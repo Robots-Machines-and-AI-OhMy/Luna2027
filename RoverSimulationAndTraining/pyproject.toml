@@ -26,7 +26,7 @@ build-backend = "setuptools.build_meta"
 include-package-data = false
 
 [tool.setuptools.packages.find]
-include = ["AIControllers", "Simulation", "Simulation._support", "Simulation.buildRover"]
+include = ["AIControllers", "Simulation", "Simulation._support"]
 namespaces = false
 
 [tool.setuptools.package-data]

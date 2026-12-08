@@ -1,168 +1,171 @@
-"""Run the rover through Isaac Lab's Newton backend on CPU or CUDA."""
-
-import argparse
-from contextlib import ExitStack, contextmanager
+﻿from contextlib import ExitStack, contextmanager
+from itertools import count
 from pathlib import Path
-import sys
+import random
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 
-if __name__ == "__main__" and not __package__:
-    # Keep direct script launches working alongside `python -m Simulation.runRover`.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    __package__ = "Simulation"
-
-from ._support.runtime import configure_runtime, verify_cpu_runtime
-from .manualController import RoverController
+from ._arena_assets import build_arena_assets
+from ._support.runtime import configure_runtime
 
 
-DT = 1.0 / 120.0
-# Wheel collision radius and left/right axle spacing from lunabot_2627.urdf.
+PHYSICS_HZ = 120
+DT = 1 / PHYSICS_HZ
+ACTION_STEPS = 12
+ARENA_SECONDS = 120
+ARENA_STEPS = ARENA_SECONDS * PHYSICS_HZ
 WHEEL_RADIUS = 0.14796
-TRACK_WIDTH = 0.541191
-
-
-def differential_drive(v, yaw_rate):
-    return (v - yaw_rate * TRACK_WIDTH / 2) / WHEEL_RADIUS, (v + yaw_rate * TRACK_WIDTH / 2) / WHEEL_RADIUS
-
-
-def run_simulator(sim, scene, max_steps, realtime=False, *, controller=None):
-    import torch
-
-    if controller is None:
-        controller = RoverController()
-    robot = scene["robot"]
-    left_ids = [robot.joint_names.index(name) for name in ("wheel_front_left_joint", "wheel_rear_left_joint")]
-    right_ids = [robot.joint_names.index(name) for name in ("wheel_front_right_joint", "wheel_rear_right_joint")]
-    targets = robot.data.root_pos_w.torch.new_zeros((robot.num_instances, robot.num_joints))
-    dt = sim.get_physics_dt()
-    step = 0
-    wall_start = time.monotonic()
-    while sim.is_running() and (max_steps == 0 or step < max_steps):
-        v, yaw_rate = controller.update(robot, scene["camera"], dt)
-        left_speed, right_speed = differential_drive(v, yaw_rate)
-        targets[:, left_ids] = torch.as_tensor(
-            left_speed, device=targets.device, dtype=targets.dtype
-        ).reshape(-1, 1)
-        targets[:, right_ids] = torch.as_tensor(
-            right_speed, device=targets.device, dtype=targets.dtype
-        ).reshape(-1, 1)
-        robot.actuators.target_command.set_velocity_index(value=targets)
-        scene.write_data_to_sim()
-        sim.step()
-        scene.update(dt)
-        step += 1
-        if realtime:
-            # Pace visualizers near real time instead of racing past the scene.
-            delay = wall_start + step * dt - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-        # if step % 120 == 0:
-        #     print(f"time={step * dt:.1f}s position={robot.data.root_pos_w.torch.tolist()}", flush=True)
-    return step
-
-
-def add_simulation_arguments(parser, default_viz=None):
-    parser.add_argument("--num-envs", type=int, default=1, help="Independent rover worlds sharing one static arena.")
-    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    viz_help = "Defaults to newton_gl for CPU and none for CUDA." if default_viz is None else "Defaults to headless."
-    parser.add_argument("--viz", choices=["none", "newton_gl"], default=default_viz, help=viz_help)
-
-
-def validate_simulation_arguments(parser, args):
-    if args.num_envs < 1:
-        parser.error("--num-envs must be positive")
-    if args.device == "cpu" and args.num_envs > 1:
-        parser.error("Native MuJoCo on CPU supports one world per process. Use --device cuda for --num-envs > 1.")
 
 
 @contextmanager
-def open_simulation(device, num_envs, viz=None, *, layout_seed=None, window_size=(1100, 720)):
-    with TemporaryDirectory(prefix="luna-arena-") as asset_dir:
-        yield from _open_simulation(device, num_envs, viz, layout_seed, Path(asset_dir), window_size)
-
-
-def _open_simulation(device, num_envs, viz, layout_seed, asset_dir, window_size):
-    device = configure_runtime(device)
+def open_simulation(device, arena, rocks, num_envs, viz, overview=False, recorder=None):
     cpu = device == "cpu"
-    viz = viz or ("newton_gl" if cpu else "none")
 
-    import isaaclab.sim as sim_utils
     from isaaclab.app import launch_simulation
+    from isaaclab.sim import SimulationCfg, SimulationContext
     from isaaclab.utils import instantiate
     from isaaclab_newton.physics import MJWarpSolverCfg, NewtonCfg
-
-    from .buildRover.makeRover import ROVER_USD, build_rover
     from .scene import create_rover_scene
 
-    if not ROVER_USD.is_file():
-        build_rover()
-
-    # Integrate velocity-servo damping implicitly on either solver.
-    solver_cfg = MJWarpSolverCfg(use_mujoco_cpu=cpu, integrator="implicitfast")
+    solver = MJWarpSolverCfg(use_mujoco_cpu=cpu, integrator="implicitfast")
     if cpu:
         from ._support.physics import CpuMJWarpSolver
 
-        solver_cfg.class_type = CpuMJWarpSolver
-    sim_cfg = sim_utils.SimulationCfg(
-        dt=DT,
-        device=device,
-        use_fabric=False,
-        physics=NewtonCfg(use_cuda_graph=not cpu, solver_cfg=solver_cfg),
+        solver.class_type = CpuMJWarpSolver
+    sim_cfg = SimulationCfg(
+        dt=DT, device=device, use_fabric=False,
+        physics=NewtonCfg(use_cuda_graph=not cpu, solver_cfg=solver),
     )
-    # Each rover has its own Newton world at the origin of the same global arena.
-    scene_cfg, craters, boulders = create_rover_scene(num_envs, asset_dir, layout_seed)
-    if viz == "newton_gl":
-        from ._support.opengl import close_windows
-        from isaaclab.visualizers import PerspectiveCameraCfg, SceneCameraCfg, VisualizerCfg, WindowCfg
-        from isaaclab_visualizers.newton import NewtonGLBackendCfg
-
-        if cpu:
-            from ._support.opengl import prepare_software_opengl, verify_software_opengl
-
-            prepare_software_opengl()
-        sim_cfg.visualizer_cfgs = [VisualizerCfg(
-            backend=NewtonGLBackendCfg(enable_shadows=False, enable_picking=False),
-            window=WindowCfg(size=window_size, fps=30),
-            cameras=[
-                PerspectiveCameraCfg(eye=(1.8, -2.4, 1.5), lookat=(0.0, 0.0, 0.1)),
-                SceneCameraCfg(prim_path=scene_cfg.camera.prim_path),
-            ],
-        )]
-    # Include the scene in launch validation so the camera resolves to Newton, never Kit.
-    with launch_simulation(
-        SimpleNamespace(sim=sim_cfg, scene=scene_cfg),
-        {"visualizer": viz, "device": device},
-    ), ExitStack() as cleanup:
+    with ExitStack() as windows:
+        scene_cfg = create_rover_scene(arena, rocks, num_envs)
         if viz == "newton_gl":
-            cleanup.callback(close_windows)
-        sim = sim_utils.SimulationContext(sim_cfg)
+            from isaaclab.visualizers import PerspectiveCameraCfg, SceneCameraCfg, VisualizerCfg, WindowCfg
+            from isaaclab_visualizers.newton import NewtonGLBackendCfg
+            from ._support.opengl import close_windows, prepare_software_opengl
+
+            if cpu:
+                prepare_software_opengl()
+            eye = (0, -6, 9) if overview else (1.8, -2.4, 1.5)
+            size = (1100, 720)
+            if recorder is not None:
+                from ._support.recording import VIDEO_SIZE
+
+                size = VIDEO_SIZE
+            sim_cfg.visualizer_cfgs = [VisualizerCfg(
+                backend=NewtonGLBackendCfg(enable_shadows=False, enable_picking=False),
+                window=WindowCfg(size=size, fps=30),
+                cameras=[
+                    PerspectiveCameraCfg(eye=eye, lookat=(0, 0, 0.1)),
+                    SceneCameraCfg(prim_path=scene_cfg.camera.prim_path),
+                ],
+            )]
+        config = SimpleNamespace(sim=sim_cfg, scene=scene_cfg)
+        windows.enter_context(launch_simulation(config, {"device": device, "visualizer": viz}))
+        if viz == "newton_gl":
+            windows.callback(close_windows)
+        sim = SimulationContext(sim_cfg)
         scene = instantiate(scene_cfg)
-        scene.rover_obstacles = (*craters, *boulders)
-        scene.rover_craters = craters
         sim.reset()
-        if cpu and viz == "newton_gl":
-            verify_software_opengl()
-        print(f"Isaac Lab rover initialized on {device}. Worlds: {scene.num_envs}", flush=True)
+        if recorder is not None:
+            sim.add_render_callback("recording", lambda _: recorder.capture(sim))
+            windows.callback(sim.remove_render_callback, "recording")
+        print(f"Simulator ready on {device} with {num_envs} rover(s) sharing one arena layout", flush=True)
         yield sim, scene
-        if cpu:
-            verify_cpu_runtime()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_simulation_arguments(parser)
-    parser.add_argument("--steps", type=int, default=0, help="Stop after N steps; 0 runs until Ctrl+C.")
-    args = parser.parse_args()
-    validate_simulation_arguments(parser, args)
-    if args.steps < 0:
-        parser.error("--steps must be non-negative")
+def drive(sim, scene, controller, realtime=False, show_goals=None):
+    robot = scene["robot"]
+    camera = scene["camera"]
+    left = [robot.joint_names.index(f"wheel_{end}_left_joint") for end in ("front", "rear")]
+    right = [robot.joint_names.index(f"wheel_{end}_right_joint") for end in ("front", "rear")]
+    targets = robot.data.root_pos_w.torch.new_zeros((robot.num_instances, robot.num_joints))
+    started = time.monotonic()
+    steps = 0
+    while sim.is_running():
+        forward, turn = controller.choose_action(camera)
+        targets[:, left] = ((forward - turn).clamp(-1, 1) / WHEEL_RADIUS)[:, None]
+        targets[:, right] = ((forward + turn).clamp(-1, 1) / WHEEL_RADIUS)[:, None]
+        for _ in range(ACTION_STEPS):
+            if not sim.is_running():
+                return False
+            robot.actuators.target_command.set_velocity_index(value=targets)
+            scene.write_data_to_sim()
+            sim.step()
+            scene.update(DT)
+            controller.check_hazards()
+            steps += 1
+            if realtime:
+                time.sleep(max(0, started + steps * DT - time.monotonic()))
+        reset_ids = controller.finish_action()
+        if controller.training and steps == ARENA_STEPS:
+            controller.finish_rollout(camera)
+            return sim.is_running()
+        if len(reset_ids):
+            controller.reset_episodes(reset_ids)
+            if show_goals is not None:
+                show_goals()
+            # Refresh observations at the new pose before the next policy action.
+            sim.forward()
+            camera.update(0, force_recompute=True)
+    return False
 
-    with open_simulation(args.device, args.num_envs, args.viz) as (sim, scene):
-        realtime = args.viz == "newton_gl" or (args.viz is None and args.device == "cpu")
-        run_simulator(sim, scene, args.steps, realtime=realtime)
 
+def run(device, num_envs, viz, load=None, save=None, training=True, recorder=None):
+    if training:
+        viz = "none"
+    device = configure_runtime(device)
+    from AIControllers.MLPController import RoverController, load_checkpoint
+    from ._support.hazards import RoverHazards
 
-if __name__ == "__main__":
-    main()
+    checkpoint = load_checkpoint(load) if load else None
+    seeds = count(random.randrange(2**32))
+    controller = None
+    try:
+        while True:
+            with TemporaryDirectory(prefix="luna-arena-") as folder, ExitStack() as stack:
+                arena = Path(folder)
+                craters, rocks = build_arena_assets(arena, next(seeds))
+                sim, scene = stack.enter_context(open_simulation(
+                    device, arena, rocks, num_envs, viz, overview=not training, recorder=recorder,
+                ))
+                obstacles = (*craters, *rocks)
+                hazards = RoverHazards(sim, craters)
+                if controller is None:
+                    rover = RoverController(scene, obstacles, hazards, training=training, save_path=save)
+                    if checkpoint is not None:
+                        rover.load(checkpoint)
+                    controller = rover
+                else:
+                    controller.attach(scene, obstacles, hazards)
+
+                show_goals = None
+                if not training and viz == "newton_gl":
+                    import torch
+                    from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+                    from isaaclab.sim import PreviewSurfaceCfg, SphereCfg
+
+                    goal_marker = VisualizationMarkers(VisualizationMarkersCfg(
+                        prim_path="/Visuals/RoverGoal",
+                        markers={"goal": SphereCfg(
+                            radius=0.15,
+                            visual_material=PreviewSurfaceCfg(diffuse_color=(1.0, 0.25, 0.02)),
+                        )},
+                    ))
+                    height = controller.goals.new_full((num_envs, 1), 0.35)
+
+                    def show_goals():
+                        goal_marker.visualize(translations=torch.cat((controller.goals, height), dim=1))
+
+                    show_goals()
+
+                sim.forward()
+                scene["camera"].update(0.1, force_recompute=True)
+                if not drive(sim, scene, controller, realtime=viz == "newton_gl", show_goals=show_goals):
+                    break
+            print(f"Regenerating arena after {ARENA_STEPS * DT:g} simulated seconds", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if save and controller is not None:
+            controller.save(save)

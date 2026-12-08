@@ -17,22 +17,15 @@ def main():
     args = parser.parse_args()
     if not args.headless and (sys.platform != "win32" or sys.maxsize <= 2**32):
         raise SystemExit("The CPU viewer setup currently supports Windows x64.")
-    # Source-built Isaac Lab wheels omit this runtime configuration.
     isaaclab = Path(find_spec("isaaclab").origin).parent
     experience = isaaclab / "apps" / "isaaclab.python.kit"
     if not experience.is_file():
         url = "https://raw.githubusercontent.com/isaac-sim/IsaacLab/90a16f06685dbf7948262eafa628c470b4cdc78c/apps/isaaclab.python.kit"
-        with urlopen(url, timeout=60) as response:
-            data = response.read()
         experience.parent.mkdir(exist_ok=True)
-        experience.write_bytes(data)
-    if args.headless:
-        print("Isaac Lab runtime files are ready.")
-        return
+        with urlopen(url, timeout=60) as response:
+            experience.write_bytes(response.read())
     mesa = Path(sys.prefix) / "mesa"
-    if not (mesa / "x64" / "opengl32.dll").is_file():
-        if not shutil.which("tar"):
-            raise SystemExit("Windows tar.exe is required to install the CPU viewer.")
+    if not args.headless and not (mesa / "x64" / "opengl32.dll").is_file():
         print("Installing CPU-only OpenGL...", flush=True)
         url = "https://github.com/pal1000/mesa-dist-win/releases/download/26.2.2/mesa3d-26.2.2-release-msvc.7z"
         checksum = "0f21394d44036019bb5c07a3788dd278fd7b7b3469077a4686f0d639e8e874a1"
@@ -48,7 +41,7 @@ def main():
             subprocess.run(["tar", "-xf", str(archive), "-C", str(mesa)], check=True)
         if not (mesa / "x64" / "opengl32.dll").is_file():
             raise SystemExit("Software OpenGL installation failed.")
-    print("Ready. Run uv run Simulation/runRover.py --device cpu")
+    print("Ready. Run uv run trainRover.py --device cpu")
 
 
 if __name__ == "__main__":

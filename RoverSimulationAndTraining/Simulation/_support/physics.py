@@ -1,11 +1,8 @@
-"""Isaac Lab adapter for Newton's native MuJoCo CPU solver."""
-
 from isaaclab_newton.physics.mjwarp_solver import MJWarpSolver
 
 
 class CpuMJWarpSolver(MJWarpSolver):
-    # Newton's CPU solver handles collision response internally, but does not
-    # implement its optional contact-export API. This rover has no contact sensor.
+    # Read native MuJoCo contacts directly on CPU.
     contact_sensors = False
 
     @classmethod
