@@ -27,6 +27,11 @@ Training rebuilds the arena every 256 simulated seconds.
 Put device, rover count, seed, training duration, and resume settings in
 [`training.toml`](training.toml). CPU mode supports one rover. For parallel
 training, set `device = "cuda"` and increase `num_envs`.
+Use `--num-envs` to override the configured count for a run.
+
+```powershell
+uv run trainRover.py --model gru --num-envs 8
+```
 
 Checkpoints are saved as `checkpoints/mlp/mlp<number>.pt` or
 `checkpoints/gru/gru<number>.pt`, using the PPO update count as the number.
