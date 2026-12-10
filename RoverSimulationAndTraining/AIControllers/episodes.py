@@ -31,24 +31,24 @@ def goal_candidates(position, obstacle_specs):
     return candidates
 
 
-def sample_goals(candidates, position):
+def sample_goals(candidates, position, generator=None):
     distances = torch.cdist(position, candidates)
     eligible = distances >= 0.6
     # An exceptionally tight layout can leave only nearby clear goals.
     fallback = ~eligible.any(dim=1, keepdim=True) & (distances == distances.amax(dim=1, keepdim=True))
     weights = torch.where(eligible, distances ** GOAL_DISTANCE_POWER, fallback.float())
-    return candidates[torch.multinomial(weights, 1).squeeze(1)]
+    return candidates[torch.multinomial(weights, 1, generator=generator).squeeze(1)]
 
 
-def reset_rovers(scene, env_ids):
+def reset_rovers(scene, env_ids, generator=None):
     robot = scene["robot"]
     data = robot.data
     scene.reset(env_ids)
     pose = data.default_root_pose.torch[env_ids].clone()
     x0, x1, y0, y1 = START_ZONE
-    pose[:, 0].uniform_(x0 + START_MARGIN, x1 - START_MARGIN)
-    pose[:, 1].uniform_(y0 + START_MARGIN, y1 - START_MARGIN)
-    yaw = torch.empty_like(pose[:, 0]).uniform_(-math.pi, math.pi)
+    pose[:, 0].uniform_(x0 + START_MARGIN, x1 - START_MARGIN, generator=generator)
+    pose[:, 1].uniform_(y0 + START_MARGIN, y1 - START_MARGIN, generator=generator)
+    yaw = torch.empty_like(pose[:, 0]).uniform_(-math.pi, math.pi, generator=generator)
     pose[:, 3:] = 0.0  # quaternion (x, y, z, w) for a pure yaw rotation
     pose[:, 5] = (yaw / 2).sin()
     pose[:, 6] = (yaw / 2).cos()
@@ -62,21 +62,31 @@ def reset_rovers(scene, env_ids):
 
 
 class EpisodeMetrics:
-    """Count completed attempts in the rollout for the next PPO update."""
+    """Count outcomes per completed goal attempt."""
+
+    OUTCOMES = ("goal", "boulder", "hole", "wall", "timeout")
 
     def __init__(self, position):
-        self.counts = position.new_zeros(2, dtype=torch.long)
-        self.arena = 0
+        self.counts = position.new_zeros(1 + len(self.OUTCOMES), dtype=torch.long)
 
-    def start_arena(self):
-        self.counts.zero_()
-        self.arena += 1
+    def record(self, finished, success, boulder, hole, wall, timeout):
+        self.counts += torch.stack(tuple(flags.sum() for flags in (finished, success, boulder, hole, wall, timeout)))
 
-    def record(self, finished, success):
-        self.counts += torch.stack((success.sum(), finished.sum()))
+    def read(self):
+        attempts, *counts = self.counts.tolist()
+        return dict(attempts=attempts, **dict(zip(self.OUTCOMES, counts)))
 
-    def report(self, update):
-        successes, attempts = self.counts.tolist()
-        label = f"[arena {self.arena:>3} | update {update:>5}]"
-        print(f"{label} successes={successes} | attempts={attempts}", flush=True)
-        self.counts.zero_()
+    @classmethod
+    def percentages(cls, summary):
+        attempts = summary["attempts"]
+        return {key: 100 * summary[key] / attempts if attempts else None for key in cls.OUTCOMES}
+
+    @classmethod
+    def csv_row(cls, summary):
+        return {**summary, **{f"{key}_pct": value for key, value in cls.percentages(summary).items()}}
+
+    @classmethod
+    def describe(cls, summary):
+        percentages = cls.percentages(summary)
+        outcomes = [f"{key}={value:.1f}%" if value is not None else f"{key}=n/a" for key, value in percentages.items()]
+        return " | ".join([f"attempts={summary['attempts']}", *outcomes])

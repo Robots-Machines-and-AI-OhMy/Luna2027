@@ -1,15 +1,15 @@
-﻿"""Watch an MLP checkpoint drive a rover."""
+﻿"""Watch a local-map MLP or GRU checkpoint drive a rover."""
 
 import argparse
 from pathlib import Path
 
-from Simulation.runRover import run
+from Simulation.runRover import view
 from Simulation._support.recording import VIDEO_SIZE, VideoRecorder
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path, help="GRU or feed-forward MLP checkpoint.")
+    parser.add_argument("checkpoint", type=Path, help="Local-map MLP or GRU checkpoint.")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--record", type=Path, metavar="PATH", help=f"Record the viewer to a {VIDEO_SIZE[1]}p MP4")
     args = parser.parse_args()
@@ -23,7 +23,7 @@ def main():
 
     recorder = VideoRecorder(args.record) if args.record else None
     try:
-        run(args.device, 1, "newton_gl", load=args.checkpoint, training=False, recorder=recorder)
+        view(args.device, args.checkpoint, recorder=recorder)
     except (ValueError, FileExistsError) as error:
         parser.exit(1, f"{error}\n")
     finally:

@@ -140,14 +140,19 @@ class RecurrentPolicy(Policy):
 
 
 def feed_forward_batches(model, observations, active, targets):
-    observations = torch.stack(observations).flatten(0, 1)
+    structured = isinstance(observations[0], tuple)
+    if structured:
+        observations = tuple(torch.stack(field).flatten(0, 1) for field in zip(*observations))
+    else:
+        observations = torch.stack(observations).flatten(0, 1)
     targets = [target.flatten(0, 1) for target in targets]
     valid = active.flatten().nonzero().flatten()
     for _ in range(PPO_EPOCHS):
-        order = torch.randperm(len(valid), device=observations.device)
+        order = torch.randperm(len(valid), device=valid.device)
         for indices in order.split(MINIBATCH_SIZE):
             batch = valid[indices]
-            yield model(observations[batch]), [target[batch] for target in targets]
+            inputs = tuple(field[batch] for field in observations) if structured else observations[batch]
+            yield model(inputs), [target[batch] for target in targets]
 
 
 def recurrent_batches(model, inputs, active, targets):
@@ -188,7 +193,7 @@ def train_ppo(model, optimizer, rollout, next_value):
     returns = advantages + values
     valid_advantages = advantages[active]
     if not len(valid_advantages):
-        return
+        return False
     if len(valid_advantages) > 1:
         advantages[active] = (
             (valid_advantages - valid_advantages.mean()) / (valid_advantages.std(unbiased=False) + 1e-8)
@@ -196,6 +201,7 @@ def train_ppo(model, optimizer, rollout, next_value):
 
     batches = recurrent_batches if isinstance(model, RecurrentPolicy) else feed_forward_batches
     targets = actions, old_log_probs, advantages, returns
+    updated = False
     for (distribution, value), (action, old_log_prob, advantage, target_return) in batches(
         model, observations, active, targets,
     ):
@@ -216,5 +222,7 @@ def train_ppo(model, optimizer, rollout, next_value):
         loss.backward()
         model.clip_gradients(0.5)
         optimizer.step()
+        updated = True
         with torch.no_grad():
             model.log_std.clamp_(-3, 0)
+    return updated

@@ -1,31 +1,81 @@
-﻿"""Train the rover's MLP policy."""
+"""Train a local-map MLP or a GRU with the settings in training.toml."""
 
 import argparse
+import csv
+from datetime import UTC, datetime
 from pathlib import Path
+import tomllib
 
-from Simulation.runRover import run
+from Simulation.runRover import PHYSICS_HZ, configure_runtime, run_training
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
-    parser.add_argument("--model", choices=["mlp"], default="mlp")
-    parser.add_argument("--num-envs", type=int, default=1)
-    parser.add_argument("--viz", choices=["none"], default="none",
-                        help="Training is headless. Use viewRover.py to visualize a checkpoint.")
-    parser.add_argument("--save", type=Path)
-    parser.add_argument("--gru", action=argparse.BooleanOptionalAction, default=True,
-                        help="Use GRU memory for a new model (default).")
-    parser.add_argument("--load", type=Path, help="Resume with the architecture saved in the checkpoint.")
+    parser.add_argument("--model", choices=("mlp", "gru"), required=True,
+                        help="mlp uses a local obstacle map. gru uses recurrent RGB/depth features.")
     args = parser.parse_args()
-    if args.num_envs < 1:
-        parser.error("--num-envs must be positive")
-    if args.device == "cpu" and args.num_envs != 1:
-        parser.error("CPU mode supports one rover")
-    if args.load and not args.load.is_file():
-        parser.error(f"Checkpoint not found: {args.load}")
 
-    run(args.device, args.num_envs, args.viz, load=args.load, save=args.save, gru=args.gru)
+    config_path = Path(__file__).with_name("training.toml")
+    try:
+        with config_path.open("rb") as file:
+            config = tomllib.load(file)
+        device = config["device"]
+        num_envs = config["num_envs"]
+        seed = config["seed"]
+        checkpoint_seconds = config["checkpoint_seconds"]
+        max_seconds = config["max_simulated_seconds"]
+        output = config_path.parent / config["output_dir"]
+        resume = config_path.parent / config["resume"] if config["resume"] else None
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        parser.error(f"{config_path.name}: {error}")
+
+    if device not in ("cpu", "cuda"):
+        parser.error("training.toml: device must be cpu or cuda")
+    if type(num_envs) is not int or num_envs < 1 or (device == "cpu" and num_envs != 1):
+        parser.error("training.toml: num_envs must be positive and CPU mode supports one rover")
+    if type(seed) is not int or not 0 <= seed < 2**31:
+        parser.error("training.toml: seed must be an integer from 0 through 2147483647")
+    if type(checkpoint_seconds) is not int or checkpoint_seconds < 1:
+        parser.error("training.toml: checkpoint_seconds must be a positive integer")
+    if type(max_seconds) is not int or max_seconds < 0:
+        parser.error("training.toml: max_simulated_seconds must be a nonnegative integer")
+    if resume is not None and not resume.is_file():
+        parser.error(f"Checkpoint not found: {resume}")
+
+    device = configure_runtime(device)
+    from AIControllers.checkpoints import load_checkpoint
+    from AIControllers.episodes import EpisodeMetrics
+
+    try:
+        checkpoint = load_checkpoint(resume, args.model) if resume else None
+    except ValueError as error:
+        parser.error(str(error))
+
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    folder = output / args.model / timestamp
+    folder.mkdir(parents=True)
+    metrics = folder / "training.csv"
+    print(f"Training {args.model}. Metrics and checkpoints: {folder}", flush=True)
+    counts = dict.fromkeys(("attempts", *EpisodeMetrics.OUTCOMES), 0)
+    with metrics.open("x", newline="", encoding="utf-8") as file:
+        columns = ["update", "arena", "physics_steps", "simulated_seconds", *EpisodeMetrics.csv_row(counts)]
+        writer = csv.DictWriter(file, fieldnames=columns)
+        writer.writeheader()
+        file.flush()
+
+        def report(update, arena, physics_steps, summary):
+            seconds = physics_steps / PHYSICS_HZ
+            writer.writerow({
+                "update": update, "arena": arena, "physics_steps": physics_steps, "simulated_seconds": seconds,
+                **EpisodeMetrics.csv_row(summary),
+            })
+            file.flush()
+            print(f"[arena {arena} | update {update} | {seconds:.1f} s] {EpisodeMetrics.describe(summary)}", flush=True)
+
+        run_training(
+            device, args.model, num_envs=num_envs, seed=seed, max_steps=max_seconds * PHYSICS_HZ,
+            checkpoint_steps=checkpoint_seconds * PHYSICS_HZ, checkpoint=checkpoint, folder=folder, report=report,
+        )
 
 
 if __name__ == "__main__":

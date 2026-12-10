@@ -1,54 +1,69 @@
-﻿# Rover simulation and training
+# Rover simulation and training
 
-Run these commands from this folder. Install the project environment with `uv sync`.
-Run `uv run Simulation/setup.py --headless` to prepare the simulator runtime.
-On Windows, run `uv run Simulation/setup.py` to also install the CPU viewer.
+Run these commands from `RoverSimulationAndTraining`. Install the project with
+`uv sync`, then run `uv run Simulation/setup.py --headless` for training and
+evaluation. On Windows x64, run `uv run Simulation/setup.py` to also install
+the software OpenGL viewer.
 
-## Arenas
-
-Training runs the rovers in independent worlds with one shared rock and crater
-layout. A rover that reaches a goal continues from its current pose toward a
-new goal. A boulder collision, wall collision, crater entry, or 30 simulated
-seconds on one goal resets that rover. Hazards also take back the progress
-reward earned toward the current goal. Every 256 simulated seconds (30,720
-physics steps), training rebuilds the arena and carries forward the policy and
-optimizer. The crater surface uses 1 cm visual cells and 6 cm collision cells.
-Arena files are temporary.
-
-## Training
+## Train
 
 ```powershell
-uv run trainRover.py --device cpu --save rover-gru.pt
-uv run trainRover.py --device cuda --num-envs 8 --save rover-gru.pt
-uv run trainRover.py --device cuda --num-envs 8 --load rover-gru.pt --save rover-gru.pt
-uv run trainRover.py --device cuda --num-envs 8 --no-gru --save rover-mlp.pt
+uv run trainRover.py --model mlp
+uv run trainRover.py --model gru
 ```
 
-The camera renders 672×376 RGB and depth with a 100 m far clip. The depth input
-models returns from 0.3 to 20 m, with linear contrast out to 8 m. New models
-use a convolutional encoder on the 168×94 pooled RGB and depth frames and
-also receive the goal relative to the rover. PPO makes up to four passes per
-rollout and stops early if the updated policy moves too far from the one
-that collected the rollout.
-Press Ctrl+C to stop and save when `--save` is set. CPU mode supports one rover.
+`mlp` uses the local obstacle map from `main`. It projects depth into a 5 cm
+grid and reads a rover-centered window alongside RGB, depth, and navigation
+features. `gru` uses RGB, depth, the relative goal, and rover motion. Its
+64-unit recurrent state carries across goals and clears on respawn.
 
-New GRU models normalize the actor's camera and navigation features before
-the 64-unit GRU. The feed-forward critic has its own camera encoder and
-feature layers. PPO clips the actor and critic gradients separately.
-Each rover keeps its own hidden state across goals and clears it on respawn
-or arena rebuild. PPO trains on sequences of up to 32 consecutive decisions
-per rover. To resume, pass a checkpoint to `--load`. The trainer and viewer
-select its saved architecture and input size. Start a new training run to
-use the separate critic and GRU input normalization.
+Both models use the same simulator, PPO update code, and 50-point hazard
+penalty. Each camera renders 672×376 RGB and depth, and new models use 168×94
+pooled frames. Physics runs at 120 Hz and the policy makes 10 decisions per
+simulated second. A successful rover continues toward a new goal. A boulder
+or wall collision, a hole entry, or 30 seconds on one goal causes a respawn.
+Training rebuilds the arena every 256 simulated seconds.
 
-## Viewer
+Put device, rover count, seed, training duration, and resume settings in
+[`training.toml`](training.toml). CPU mode supports one rover. For parallel
+training, set `device = "cuda"` and increase `num_envs`.
+
+Each run creates a directory under `runs/<model>/` containing `training.csv`,
+numbered checkpoints, and `latest.pt`. Both models save every 3,600 simulated
+seconds by default, and save again on a clean stop or Ctrl+C. Multiple rovers
+share the same simulated clock. To resume, set `resume` in `training.toml` to
+the checkpoint path and select its model. A resumed run starts a fresh arena
+and output directory, restores the weights and optimizer, and continues the
+saved simulated clock and update count. The loader also supports local-map
+MLP checkpoints from `main` and GRU checkpoints from `simplification`.
+
+## Evaluate
 
 ```powershell
-uv run viewRover.py rover-gru.pt --device cpu
-uv run viewRover.py rover-gru.pt --record drive.mp4
+uv run evaluateRover.py "runs/mlp/run-directory/latest.pt"
 ```
 
-The overview shows the goal as an orange sphere, including in 2560×1440 MP4
-recordings. Closing the viewer or pressing Ctrl+C finishes the recording.
-Training runs headless. The viewer uses one layout, runs the checkpoint with
-deterministic steering, and continues from each goal without respawning.
+Use the corresponding `runs/mlp/` or `runs/gru/` checkpoint path. The evaluator
+selects the model from the checkpoint. It runs one rover on each of 50 fixed
+seeds, 10000–10049, for 900 simulated seconds per seed. It uses deterministic
+actions and the same goal, hazard, and respawn rules as training. The
+evaluation CSV contains one row per completed seed and a pooled summary.
+Pass `--device cuda` for GPU evaluation or `--output PATH` to name the report.
+
+Training prints and appends counts and percentages to CSV at every PPO
+update. Evaluation prints and saves the same metrics per seed. Percentages
+use completed goal attempts as the denominator and cover goals reached,
+boulders hit, holes entered, walls hit, and timeouts. One attempt can register
+multiple hazards. Percentages are blank in CSV and shown as `n/a` in the
+terminal when no attempts finish.
+
+## Watch
+
+```powershell
+uv run viewRover.py "runs/gru/run-directory/latest.pt"
+uv run viewRover.py "runs/mlp/run-directory/latest.pt" --record drive.mp4
+```
+
+The viewer uses deterministic steering and follows successive goals in one
+arena. The orange sphere marks the current goal. Recording saves a
+2560×1440 MP4 and finishes when the viewer closes or on Ctrl+C.

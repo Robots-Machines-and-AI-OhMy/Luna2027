@@ -1,7 +1,5 @@
 ﻿from contextlib import ExitStack, contextmanager, suppress
-from itertools import count
 from pathlib import Path
-import random
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -75,7 +73,7 @@ def open_simulation(device, arena, rocks, num_envs, viz, overview=False, recorde
         yield sim, scene
 
 
-def drive(sim, scene, controller, realtime=False, show_goals=None):
+def drive(sim, scene, controller, *, max_steps=None, after_action=None, realtime=False, show_goals=None):
     robot = scene["robot"]
     camera = scene["camera"]
     left = [robot.joint_names.index(f"wheel_{end}_left_joint") for end in ("front", "rear")]
@@ -83,13 +81,13 @@ def drive(sim, scene, controller, realtime=False, show_goals=None):
     targets = robot.data.root_pos_w.torch.new_zeros((robot.num_instances, robot.num_joints))
     started = time.monotonic()
     steps = 0
-    while sim.is_running():
+    while sim.is_running() and (max_steps is None or steps < max_steps):
         forward, turn = controller.choose_action(camera)
         targets[:, left] = ((forward - turn).clamp(-1, 1) / WHEEL_RADIUS)[:, None]
         targets[:, right] = ((forward + turn).clamp(-1, 1) / WHEEL_RADIUS)[:, None]
         for _ in range(ACTION_STEPS):
             if not sim.is_running():
-                return False
+                return steps
             robot.actuators.target_command.set_velocity_index(value=targets)
             scene.write_data_to_sim()
             sim.step()
@@ -101,71 +99,134 @@ def drive(sim, scene, controller, realtime=False, show_goals=None):
         goals_changed = controller.finish_action()
         if goals_changed and show_goals is not None:
             show_goals()
-        if controller.training and steps == ARENA_STEPS:
-            return sim.is_running()
-    return False
+        if after_action is not None:
+            after_action(steps)
+    return steps
 
 
-def run(device, num_envs, viz, load=None, save=None, training=True, recorder=None, *, gru=True):
-    if training:
-        viz = "none"
-    device = configure_runtime(device)
-    from AIControllers.MLPController import RoverController, load_checkpoint
-    from ._support.hazards import RoverHazards
+@contextmanager
+def open_arena(device, seed, *, num_envs=1, scoring=True, viz="none", recorder=None):
+    with TemporaryDirectory(prefix="luna-arena-") as folder:
+        arena = Path(folder)
+        craters, rocks = build_arena_assets(arena, seed)
+        with open_simulation(device, arena, rocks, num_envs, viz, overview=True, recorder=recorder) as (sim, scene):
+            hazards = None
+            if scoring:
+                from ._support.hazards import RoverHazards
 
-    checkpoint = load_checkpoint(load) if load else None
-    seeds = count(random.randrange(2**32))
+                hazards = RoverHazards(sim, craters)
+            yield sim, scene, (*craters, *rocks), hazards
+
+
+def refresh_camera(sim, scene):
+    sim.forward()
+    scene["camera"].update(ACTION_SECONDS, force_recompute=True)
+
+
+def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps, checkpoint, folder, report):
+    import torch
+    from AIControllers.checkpoints import save_checkpoint
+    from AIControllers.MLPController import ROLLOUT_ACTIONS, RoverController
+
+    previous = checkpoint or {}
+    physics_steps = previous.get("physics_steps", 0)
+    stop_at = physics_steps + max_steps if max_steps else None
+    arena = previous.get("arena", 0)
     controller = None
+    saved = None
+    torch.manual_seed(seed)
+
+    def save():
+        nonlocal saved
+        progress = (controller.updates, physics_steps)
+        if saved != progress:
+            path = save_checkpoint(folder, controller.checkpoint(physics_steps, arena))
+            saved = progress
+            print(f"Saved {path}", flush=True)
+
     try:
-        while True:
-            with TemporaryDirectory(prefix="luna-arena-") as folder, ExitStack() as stack:
-                arena = Path(folder)
-                craters, rocks = build_arena_assets(arena, next(seeds))
-                sim, scene = stack.enter_context(open_simulation(
-                    device, arena, rocks, num_envs, viz, overview=not training, recorder=recorder,
-                ))
-                obstacles = (*craters, *rocks)
-                hazards = RoverHazards(sim, craters) if training else None
+        while stop_at is None or physics_steps < stop_at:
+            arena_start = physics_steps
+            arena_limit = ARENA_STEPS if stop_at is None else min(ARENA_STEPS, stop_at - arena_start)
+            # Default evaluation seeds are in the lower half of the 32-bit seed space.
+            layout_seed = 2**31 + (seed + arena) % 2**31
+            arena += 1
+            with open_arena(device, layout_seed, num_envs=num_envs) as (sim, scene, obstacles, hazards):
                 if controller is None:
-                    controller = RoverController(
-                        scene, obstacles, hazards, training=training, save_path=save, checkpoint=checkpoint, gru=gru,
-                    )
-                else:
-                    controller.attach(scene, obstacles, hazards)
-
-                show_goals = None
-                if not training and viz == "newton_gl":
-                    import torch
-                    from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
-                    from isaaclab.sim import PreviewSurfaceCfg, SphereCfg
-
-                    goal_marker = VisualizationMarkers(VisualizationMarkersCfg(
-                        prim_path="/Visuals/RoverGoal",
-                        markers={"goal": SphereCfg(
-                            radius=0.15,
-                            visual_material=PreviewSurfaceCfg(diffuse_color=(1.0, 0.25, 0.02)),
-                        )},
-                    ))
-                    height = controller.goals.new_full((num_envs, 1), 0.35)
-
-                    def show_goals():
-                        goal_marker.visualize(translations=torch.cat((controller.goals, height), dim=1))
-
-                    show_goals()
-
-                sim.forward()
+                    controller = RoverController(scene, backend, training=True, checkpoint=checkpoint)
+                    checkpoint = None
+                controller.attach(scene, obstacles, hazards, layout_seed)
+                refresh_camera(sim, scene)
                 camera = scene["camera"]
-                camera.update(ACTION_SECONDS, force_recompute=True)
-                keep_running = False
+
+                def optimize():
+                    summary = controller.finish_rollout(camera)
+                    if summary is not None:
+                        report(controller.updates, arena, physics_steps, summary)
+
+                def after_action(steps):
+                    nonlocal physics_steps
+                    physics_steps = arena_start + steps
+                    checkpoint_due = physics_steps % checkpoint_steps == 0
+                    if len(controller.rollout) >= ROLLOUT_ACTIONS or checkpoint_due or steps == arena_limit:
+                        optimize()
+                    if checkpoint_due:
+                        save()
+
+                interrupted = True
                 with suppress(KeyboardInterrupt):
-                    keep_running = drive(sim, scene, controller, realtime=viz == "newton_gl", show_goals=show_goals)
-                if training:
-                    controller.finish_rollout(camera)
-                if not keep_running:
+                    steps = drive(sim, scene, controller, max_steps=arena_limit, after_action=after_action)
+                    interrupted = False
+                optimize()
+                if interrupted or steps < arena_limit or not sim.is_running():
                     break
-            print(f"Regenerating arena after {ARENA_STEPS * DT:g} simulated seconds", flush=True)
     except KeyboardInterrupt:
         pass
-    finally:
-        if save and controller is not None:
-            controller.save(save)
+    if controller is not None:
+        save()
+
+
+def evaluate_case(device, backend, checkpoint, seed, steps):
+    from AIControllers.MLPController import RoverController
+
+    with open_arena(device, seed) as (sim, scene, obstacles, hazards):
+        controller = RoverController(scene, backend, training=False, checkpoint=checkpoint)
+        controller.attach(scene, obstacles, hazards, seed)
+        refresh_camera(sim, scene)
+        actual_steps = drive(sim, scene, controller, max_steps=steps)
+        if actual_steps != steps:
+            raise RuntimeError(f"Simulation stopped after {actual_steps} of {steps} steps for seed {seed}.")
+        return controller.metrics.read()
+
+
+def view(device, path, recorder=None):
+    import random
+
+    device = configure_runtime(device)
+    import torch
+    from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
+    from isaaclab.sim import PreviewSurfaceCfg, SphereCfg
+
+    from AIControllers.checkpoints import checkpoint_model, load_checkpoint
+    from AIControllers.MLPController import RoverController
+
+    checkpoint = load_checkpoint(path)
+    with open_arena(device, random.randrange(2**32), scoring=False, viz="newton_gl", recorder=recorder) as arena:
+        sim, scene, obstacles, hazards = arena
+        controller = RoverController(scene, checkpoint_model(checkpoint), training=False, checkpoint=checkpoint)
+        controller.attach(scene, obstacles, hazards)
+        goal_marker = VisualizationMarkers(VisualizationMarkersCfg(
+            prim_path="/Visuals/RoverGoal",
+            markers={"goal": SphereCfg(
+                radius=0.15, visual_material=PreviewSurfaceCfg(diffuse_color=(1.0, 0.25, 0.02)),
+            )},
+        ))
+        height = controller.goals.new_full((1, 1), 0.35)
+
+        def show_goals():
+            goal_marker.visualize(translations=torch.cat((controller.goals, height), dim=1))
+
+        show_goals()
+        refresh_camera(sim, scene)
+        with suppress(KeyboardInterrupt):
+            drive(sim, scene, controller, realtime=True, show_goals=show_goals)
