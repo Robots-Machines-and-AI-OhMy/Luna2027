@@ -1,4 +1,4 @@
-﻿"""Watch a local-map MLP or GRU checkpoint drive a rover."""
+﻿"""Watch an MLP, GRU, or transformer checkpoint drive a rover."""
 
 import argparse
 from pathlib import Path
@@ -9,7 +9,7 @@ from Simulation._support.recording import VIDEO_SIZE, VideoRecorder
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path, help="Local-map MLP or GRU checkpoint.")
+    parser.add_argument("checkpoint", type=Path, help="Path to a saved rover checkpoint.")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--record", type=Path, metavar="PATH", help=f"Record the viewer to a {VIDEO_SIZE[1]}p MP4")
     args = parser.parse_args()

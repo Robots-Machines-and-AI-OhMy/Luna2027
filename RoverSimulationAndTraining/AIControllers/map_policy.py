@@ -3,13 +3,14 @@
 import torch
 from torch import nn
 
-from .localmap import MAP_CHANNELS, MAP_WINDOW, LocalMaps
+from .localmap import MAP_CHANNELS, LocalMaps
 from .policy import CAMERA_IMAGE_SIZE
 
 
 CAMERA_GRID = (4, 7)
 CAMERA_FEATURES = 16 * 4 * 7
-MAP_FEATURES = 8 * (MAP_WINDOW // 4) ** 2
+MAP_GRID = (16, 16)
+NAVIGATION_FEATURES = 6
 
 
 def camera_encoder():
@@ -28,33 +29,25 @@ def map_encoder():
         nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1), nn.ReLU(),
         nn.Conv2d(32, 32, kernel_size=3, padding=1), nn.ReLU(),
         nn.Conv2d(32, 8, kernel_size=1), nn.ReLU(),
+        nn.AdaptiveMaxPool2d(MAP_GRID),
         nn.Flatten(),
     )
 
 
 class MapPolicy(nn.Module):
-    # These names map the multipart checkpoints on main to this module.
-    LEGACY_MODULES = {
-        "camera": "camera_encoder",
-        "map": "map_encoder",
-        "model": "actor",
-        "value_camera": "value_camera_encoder",
-        "value_map": "value_map_encoder",
-        "value": "critic",
-    }
-
     def __init__(self):
         super().__init__()
-        features = CAMERA_FEATURES + MAP_FEATURES + 6
+        features = CAMERA_FEATURES + 8 * MAP_GRID[0] * MAP_GRID[1] + NAVIGATION_FEATURES
+        width, head_width = 368, 120
         self.camera_encoder = camera_encoder()
         self.map_encoder = map_encoder()
         self.actor = nn.Sequential(
-            nn.Linear(features, 256), nn.ReLU(), nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, 2),
+            nn.Linear(features, width), nn.ReLU(), nn.Linear(width, head_width), nn.ReLU(), nn.Linear(head_width, 2),
         )
         self.value_camera_encoder = camera_encoder()
         self.value_map_encoder = map_encoder()
         self.critic = nn.Sequential(
-            nn.Linear(features, 256), nn.Tanh(), nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, 1),
+            nn.Linear(features, width), nn.Tanh(), nn.Linear(width, head_width), nn.Tanh(), nn.Linear(head_width, 1),
         )
         self.log_std = nn.Parameter(torch.full((2,), -0.693147))
         with torch.no_grad():
@@ -78,12 +71,6 @@ class MapPolicy(nn.Module):
     def clip_gradients(self, max_norm):
         nn.utils.clip_grad_norm_(self.actor_parameters(), max_norm)
         nn.utils.clip_grad_norm_(self.critic_parameters(), max_norm)
-
-    @torch.no_grad()
-    def load_legacy(self, checkpoint):
-        for key, attribute in self.LEGACY_MODULES.items():
-            getattr(self, attribute).load_state_dict(checkpoint[key])
-        self.log_std.copy_(checkpoint["log_std"]).clamp_(-3, 0)
 
 
 class MapObservations:

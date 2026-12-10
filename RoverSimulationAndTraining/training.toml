@@ -1,6 +1,6 @@
-# Use the same settings when training the two models for comparison.
-device = "cpu"
-num_envs = 1
+# Use the same settings when training models for comparison.
+device = "cuda"
+num_envs = 128
 viz = "none"
 seed = 42
 checkpoint_updates = 10

@@ -9,3 +9,4 @@ dist/
 /evaluations/
 /checkpoints/mlp/
 /checkpoints/gru/
+/checkpoints/transformer/

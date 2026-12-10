@@ -4,12 +4,13 @@ from Simulation.runRover import ACTION_SECONDS
 from .checkpoints import FORMAT, checkpoint_model
 from .episodes import EPISODE_SECONDS, EpisodeMetrics, goal_candidates, reset_rovers, sample_goals
 from .map_policy import MapObservations, MapPolicy
-from .policy import CAMERA_IMAGE_SIZE, FEATURE_SIZE, LEGACY_IMAGE_SIZE, RecurrentPolicy, observe, train_ppo
+from .policy import CAMERA_IMAGE_SIZE, RecurrentPolicy, observe, train_ppo
+from .transformer_policy import LEARNING_RATE as TRANSFORMER_LEARNING_RATE, TransformerPolicy
 
 
 PROGRESS_WEIGHT = 2.0
 SUCCESS_REWARD = 10.0
-HAZARD_PENALTY = 50.0
+HAZARD_PENALTY = 10.0
 ROLLOUT_ACTIONS = 128
 
 
@@ -20,23 +21,16 @@ class RoverController:
         self.recurrent = backend == "gru"
         position = scene["robot"].data.root_pos_w.torch[:, :2]
         self.goals = torch.empty_like(position)
-        self.image_size = CAMERA_IMAGE_SIZE
-        self.camera_encoder = True
-        self.separate_critic = True
-        if self.recurrent and checkpoint is not None:
-            self.image_size = tuple(checkpoint.get("image_size", LEGACY_IMAGE_SIZE))
-            self.camera_encoder = checkpoint.get("camera_encoder", False)
-            self.separate_critic = checkpoint.get("separate_critic", False)
         if self.recurrent:
-            self.model = RecurrentPolicy(
-                self.image_size, camera_encoder=self.camera_encoder, separate_critic=self.separate_critic,
-            ).to(position.device)
+            self.model = RecurrentPolicy().to(position.device)
             parameters = self.model.parameters()
         else:
-            self.model = MapPolicy().to(position.device)
+            policy_type = TransformerPolicy if backend == "transformer" else MapPolicy
+            self.model = policy_type().to(position.device)
             parameters = self.model.actor_parameters() + self.model.critic_parameters()
         self.model.train(training)
-        self.optimizer = torch.optim.Adam(parameters, lr=0.0003) if training else None
+        learning_rate = TRANSFORMER_LEARNING_RATE if backend == "transformer" else 0.0003
+        self.optimizer = torch.optim.Adam(parameters, lr=learning_rate) if training else None
         self.rollout = []
         self.updates = 0
         self.metrics = EpisodeMetrics(position)
@@ -68,7 +62,7 @@ class RoverController:
         # Randomized spawns wait one decision for the camera to see the new pose.
         self.active.fill_(hazards is None)
         self.action_hazards.zero_()
-        self.hidden = position.new_zeros((len(position), FEATURE_SIZE)) if self.recurrent else None
+        self.hidden = position.new_zeros((len(position), self.model.gru.hidden_size)) if self.recurrent else None
         self.previous_pose = None
         self.metrics.counts.zero_()
 
@@ -113,8 +107,9 @@ class RoverController:
                 + SUCCESS_REWARD * success
                 - 0.1 * elapsed / (elapsed + 10.0)
                 - (HAZARD_PENALTY + PROGRESS_WEIGHT * leg_progress) * hazard
-                + 0.99 * timeout * value
             )
+            # Timeouts truncate a leg. Hazards end it without a value bootstrap.
+            reward = reward + 0.99 * timeout * value
             self.rollout.append((observation, action, log_prob, value, reward, done, self.active))
         self.metrics.record(done | success, success, boulder, hole, wall, timeout)
         self.action_hazards.zero_()
@@ -150,7 +145,7 @@ class RoverController:
         if not self.recurrent:
             return self.map_observations.observe(self.robot, camera, self.goals, self.active), None
 
-        observation = observe(self.robot, camera, self.goals, self.image_size, camera_encoder=self.camera_encoder)
+        observation = observe(self.robot, camera, self.goals, CAMERA_IMAGE_SIZE, camera_encoder=True)
         yaw = self.robot.data.heading_w.torch
         pose = torch.cat((self.robot.data.root_pos_w.torch[:, :2], yaw[:, None]), dim=1)
         previous = pose if self.previous_pose is None else self.previous_pose
@@ -196,18 +191,12 @@ class RoverController:
             "backend": self.backend,
             "physics_steps": physics_steps,
             "arena": arena,
-            "image_size": self.image_size,
-            "camera_encoder": self.camera_encoder,
-            "separate_critic": self.separate_critic,
         }
 
     def load(self, checkpoint):
         if checkpoint_model(checkpoint) != self.backend:
             raise ValueError(f"Checkpoint does not match --model {self.backend}.")
-        if checkpoint.get("format") != FORMAT and self.backend == "mlp":
-            self.model.load_legacy(checkpoint)
-        else:
-            self.model.load_state_dict(checkpoint["model"])
+        self.model.load_state_dict(checkpoint["model"])
         if self.training:
             self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.updates = checkpoint["updates"]

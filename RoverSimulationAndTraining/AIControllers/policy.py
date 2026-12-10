@@ -1,9 +1,7 @@
 import torch
 from torch import nn
 
-
 IMAGE_SIZE = (24, 40)
-LEGACY_IMAGE_SIZE = (12, 20)
 CAMERA_IMAGE_SIZE = (94, 168)
 DEPTH_MIN = 0.3
 DEPTH_MAX = 40.0
@@ -53,17 +51,18 @@ def make_camera_encoder():
     )
 
 
-def make_feature_layers(input_size):
+def make_feature_layers(input_size, width, feature_size):
     return nn.Sequential(
-        nn.Linear(input_size, 128),
+        nn.Linear(input_size, width),
         nn.ReLU(),
-        nn.Linear(128, FEATURE_SIZE),
+        nn.Linear(width, feature_size),
         nn.ReLU(),
     )
 
 
 class Policy(nn.Module):
-    def __init__(self, image_size=IMAGE_SIZE, motion_features=0, *, camera_encoder=False, separate_critic=False):
+    def __init__(self, image_size=IMAGE_SIZE, motion_features=0, *,
+                 camera_encoder=False, separate_critic=False, feature_width=128, feature_size=FEATURE_SIZE):
         super().__init__()
         height, width = image_size
         self.image_size = image_size
@@ -71,11 +70,11 @@ class Policy(nn.Module):
         self.camera_encoder = make_camera_encoder() if camera_encoder else None
         visual_features = 32 * 4 * 7 if camera_encoder else self.image_elements
         input_size = visual_features + 3 + motion_features
-        self.layers = make_feature_layers(input_size)
-        self.actor = nn.Linear(FEATURE_SIZE, 2)
-        self.critic = nn.Linear(FEATURE_SIZE, 1)
+        self.layers = make_feature_layers(input_size, feature_width, feature_size)
+        self.actor = nn.Linear(feature_size, 2)
+        self.critic = nn.Linear(feature_size, 1)
         self.value_camera_encoder = make_camera_encoder() if separate_critic and camera_encoder else None
-        self.value_layers = make_feature_layers(input_size) if separate_critic else None
+        self.value_layers = make_feature_layers(input_size, feature_width, feature_size) if separate_critic else None
         self.log_std = nn.Parameter(torch.full((2,), -0.7))
         if camera_encoder:
             with torch.no_grad():
@@ -118,11 +117,15 @@ class Policy(nn.Module):
 
 
 class RecurrentPolicy(Policy):
-    def __init__(self, image_size=IMAGE_SIZE, *, camera_encoder=False, separate_critic=False):
-        super().__init__(image_size, motion_features=3, camera_encoder=camera_encoder, separate_critic=separate_critic)
+    def __init__(self):
+        state_size = 256
+        super().__init__(
+            CAMERA_IMAGE_SIZE, motion_features=3, camera_encoder=True, separate_critic=True,
+            feature_width=680, feature_size=state_size,
+        )
         # Keep input scale from growing into the GRU's saturated gate regions.
-        self.input_norm = nn.LayerNorm(FEATURE_SIZE, elementwise_affine=False) if separate_critic else nn.Identity()
-        self.gru = nn.GRUCell(FEATURE_SIZE, FEATURE_SIZE)
+        self.input_norm = nn.LayerNorm(state_size, elementwise_affine=False)
+        self.gru = nn.GRUCell(state_size, state_size)
 
     def features(self, observation):
         return self.input_norm(super().features(observation))

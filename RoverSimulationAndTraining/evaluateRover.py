@@ -2,20 +2,20 @@
 
 import argparse
 import csv
-from datetime import UTC, datetime
 from pathlib import Path
+from pickle import UnpicklingError
 
 from Simulation.runRover import PHYSICS_HZ, configure_runtime, evaluate_case
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--seed-start", type=int, default=10_000)
+    parser.add_argument("checkpoint", type=Path, help="Path to a saved rover checkpoint.")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Simulation device (default: cpu).")
+    parser.add_argument("--seed-start", type=int, default=10_000, help="First evaluation seed (default: 10000).")
     parser.add_argument("--seeds", type=int, default=50, help="Number of consecutive seeds (default: 50).")
     parser.add_argument("--seconds-per-seed", type=int, default=900, help="Simulated seconds per seed (default: 900).")
-    parser.add_argument("--output", type=Path, help="Path to a new evaluation CSV.")
+    parser.add_argument("--output", type=Path, help="Path to a new evaluation CSV (default: evaluations/<model>.csv).")
     args = parser.parse_args()
     if not args.checkpoint.is_file():
         parser.error(f"Checkpoint not found: {args.checkpoint}")
@@ -26,23 +26,29 @@ def main():
     if args.output is not None and args.output.exists():
         parser.error(f"Evaluation output already exists: {args.output}")
 
-    device = configure_runtime(args.device)
+    try:
+        device = configure_runtime(args.device)
+    except RuntimeError as error:
+        parser.exit(1, f"Could not configure {args.device} evaluation: {error}\n")
     from AIControllers.checkpoints import checkpoint_model, load_checkpoint
     from AIControllers.episodes import EpisodeMetrics
 
     try:
         checkpoint = load_checkpoint(args.checkpoint)
-    except ValueError as error:
-        parser.error(str(error))
+    except (OSError, EOFError, UnpicklingError, RuntimeError, ValueError) as error:
+        parser.error(f"Could not load checkpoint {args.checkpoint}: {error}")
     backend = checkpoint_model(checkpoint)
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    output = args.output or Path(__file__).with_name("evaluations") / f"{backend}-{timestamp}.csv"
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output = args.output or Path(__file__).with_name("evaluations") / f"{backend}.csv"
     steps = args.seconds_per_seed * PHYSICS_HZ
     total = dict.fromkeys(("attempts", *EpisodeMetrics.OUTCOMES), 0)
-    print(f"Evaluating {args.checkpoint} ({backend}). Metrics: {output}", flush=True)
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        file = output.open("x", newline="", encoding="utf-8")
+    except OSError as error:
+        parser.exit(1, f"Could not create evaluation output {output}: {error.strerror}\n")
 
-    with output.open("x", newline="", encoding="utf-8") as file:
+    with file:
+        print(f"Evaluating {args.checkpoint} ({backend}). Metrics: {output}", flush=True)
         fields = ["seed", "simulated_seconds", *EpisodeMetrics.csv_row(total)]
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()

@@ -1,17 +1,18 @@
-"""Train a local-map MLP or a GRU with the settings in training.toml."""
+"""Train an MLP, GRU, or transformer with the settings in training.toml."""
 
 import argparse
 import csv
 from pathlib import Path
 import tomllib
 
+from AIControllers.checkpoints import MODELS
 from Simulation.runRover import PHYSICS_HZ, configure_runtime, run_training
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=("mlp", "gru"), required=True,
-                        help="mlp uses a local obstacle map. gru uses recurrent RGB/depth features.")
+    parser.add_argument("--model", choices=MODELS, required=True,
+                        help="mlp and transformer use a local obstacle map. gru uses recurrent RGB/depth features.")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="Override the simulation device in training.toml.")
     parser.add_argument("--num-envs", type=int, help="Override the number of rover worlds in training.toml.")
     parser.add_argument("--viz", choices=("none", "newton_gl"), help="Run headless or open the Newton GL viewer.")

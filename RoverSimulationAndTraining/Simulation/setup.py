@@ -41,7 +41,7 @@ def main():
             subprocess.run(["tar", "-xf", str(archive), "-C", str(mesa)], check=True)
         if not (mesa / "x64" / "opengl32.dll").is_file():
             raise SystemExit("Software OpenGL installation failed.")
-    print("Ready. Run uv run trainRover.py --model mlp or uv run trainRover.py --model gru")
+    print("Ready. Run uv run trainRover.py --model mlp (also accepts gru and transformer).")
 
 
 if __name__ == "__main__":
