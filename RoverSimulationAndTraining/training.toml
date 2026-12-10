@@ -6,5 +6,5 @@ checkpoint_seconds = 3600
 # Zero runs until Ctrl+C. This is the additional time to train when resuming.
 max_simulated_seconds = 0
 # Relative paths are resolved from this file. Set resume to a checkpoint path to resume.
-output_dir = "runs"
+output_dir = "checkpoints"
 resume = ""

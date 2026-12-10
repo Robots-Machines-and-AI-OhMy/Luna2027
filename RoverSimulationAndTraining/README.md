@@ -28,22 +28,24 @@ Put device, rover count, seed, training duration, and resume settings in
 [`training.toml`](training.toml). CPU mode supports one rover. For parallel
 training, set `device = "cuda"` and increase `num_envs`.
 
-Each run creates a directory under `runs/<model>/` containing `training.csv`,
-numbered checkpoints, and `latest.pt`. Both models save every 3,600 simulated
-seconds by default, and save again on a clean stop or Ctrl+C. Multiple rovers
-share the same simulated clock. To resume, set `resume` in `training.toml` to
-the checkpoint path and select its model. A resumed run starts a fresh arena
-and output directory, restores the weights and optimizer, and continues the
-saved simulated clock and update count. The loader also supports local-map
-MLP checkpoints from `main` and GRU checkpoints from `simplification`.
+Checkpoints are saved as `checkpoints/mlp/mlp<number>.pt` or
+`checkpoints/gru/gru<number>.pt`, using the PPO update count as the number.
+Saving the same update replaces its checkpoint, and each training run starts
+a new `training.csv` in the model's directory. Both models save every 3,600
+simulated seconds by default and again on a clean stop or Ctrl+C. Multiple
+rovers share the same simulated clock. To resume, set `resume` in
+`training.toml` to the checkpoint path and select its model. A resumed run
+starts a fresh arena and restores the saved weights, optimizer, simulated
+clock, and update count. The loader also supports local-map MLP checkpoints
+from `main` and GRU checkpoints from `simplification`.
 
 ## Evaluate
 
 ```powershell
-uv run evaluateRover.py "runs/mlp/run-directory/latest.pt"
+uv run evaluateRover.py "checkpoints/mlp/mlp300.pt"
 ```
 
-Use the corresponding `runs/mlp/` or `runs/gru/` checkpoint path. The evaluator
+Use the corresponding `checkpoints/mlp/` or `checkpoints/gru/` path. The evaluator
 selects the model from the checkpoint. It runs one rover on each of 50 fixed
 seeds, 10000–10049, for 900 simulated seconds per seed. It uses deterministic
 actions and the same goal, hazard, and respawn rules as training. The
@@ -60,8 +62,8 @@ terminal when no attempts finish.
 ## Watch
 
 ```powershell
-uv run viewRover.py "runs/gru/run-directory/latest.pt"
-uv run viewRover.py "runs/mlp/run-directory/latest.pt" --record drive.mp4
+uv run viewRover.py "checkpoints/gru/gru300.pt"
+uv run viewRover.py "checkpoints/mlp/mlp300.pt" --record drive.mp4
 ```
 
 The viewer uses deterministic steering and follows successive goals in one

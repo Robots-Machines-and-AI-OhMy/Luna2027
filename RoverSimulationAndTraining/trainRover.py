@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-from datetime import UTC, datetime
 from pathlib import Path
 import tomllib
 
@@ -51,13 +50,12 @@ def main():
     except ValueError as error:
         parser.error(str(error))
 
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    folder = output / args.model / timestamp
-    folder.mkdir(parents=True)
+    folder = output / args.model
+    folder.mkdir(parents=True, exist_ok=True)
     metrics = folder / "training.csv"
     print(f"Training {args.model}. Metrics and checkpoints: {folder}", flush=True)
     counts = dict.fromkeys(("attempts", *EpisodeMetrics.OUTCOMES), 0)
-    with metrics.open("x", newline="", encoding="utf-8") as file:
+    with metrics.open("w", newline="", encoding="utf-8") as file:
         columns = ["update", "arena", "physics_steps", "simulated_seconds", *EpisodeMetrics.csv_row(counts)]
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()

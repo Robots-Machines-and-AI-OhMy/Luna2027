@@ -1,6 +1,6 @@
 """Checkpoint identification and atomic publishing for both rover models."""
 
-import shutil
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import torch
@@ -40,7 +40,6 @@ def publish(path, write):
 
 
 def save_checkpoint(folder, checkpoint):
-    snapshot = folder / f"update-{checkpoint['updates']:08d}.pt"
+    snapshot = folder / f"{checkpoint['backend']}{checkpoint['updates']}.pt"
     publish(snapshot, lambda path: torch.save(checkpoint, path))
-    publish(folder / "latest.pt", lambda path: shutil.copyfile(snapshot, path))
     return snapshot
