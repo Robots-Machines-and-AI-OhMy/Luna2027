@@ -24,14 +24,20 @@ simulated second. A successful rover continues toward a new goal. A boulder
 or wall collision, a hole entry, or 30 seconds on one goal causes a respawn.
 Training rebuilds the arena every 256 simulated seconds.
 
-Put device, rover count, seed, training duration, and resume settings in
-[`training.toml`](training.toml). CPU mode supports one rover. For parallel
-training, set `device = "cuda"` and increase `num_envs`.
-Use `--num-envs` to override the configured count for a run.
+Put device, rover count, visualization, seed, training duration, and resume
+settings in [`training.toml`](training.toml). `--device`, `--num-envs`, and
+`--viz` override those settings for one run. CPU mode supports one rover.
+Use CUDA for multiple worlds. `--viz none` runs headless and
+`--viz newton_gl` opens the viewer during training.
 
 ```powershell
-uv run trainRover.py --model gru --num-envs 8
+uv run trainRover.py --model gru --device cuda --num-envs 8 --viz none
+uv run trainRover.py --model mlp --device cuda --num-envs 2 --viz newton_gl
 ```
+
+On the tested Windows CUDA setup, Newton GL can exit when the viewer reopens
+for a new arena. Training saves a checkpoint when it stops. Use `--viz none`
+for uninterrupted training across arenas.
 
 Checkpoints are saved as `checkpoints/mlp/mlp<number>.pt` or
 `checkpoints/gru/gru<number>.pt`, using the PPO update count as the number.

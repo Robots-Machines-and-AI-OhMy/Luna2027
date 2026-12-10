@@ -12,15 +12,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=("mlp", "gru"), required=True,
                         help="mlp uses a local obstacle map. gru uses recurrent RGB/depth features.")
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="Override the simulation device in training.toml.")
     parser.add_argument("--num-envs", type=int, help="Override the number of rover worlds in training.toml.")
+    parser.add_argument("--viz", choices=("none", "newton_gl"), help="Run headless or open the Newton GL viewer.")
     args = parser.parse_args()
 
     config_path = Path(__file__).with_name("training.toml")
     try:
         with config_path.open("rb") as file:
             config = tomllib.load(file)
-        device = config["device"]
+        device = args.device or config["device"]
         num_envs = args.num_envs if args.num_envs is not None else config["num_envs"]
+        viz = args.viz or config.get("viz", "none")
         seed = config["seed"]
         checkpoint_seconds = config["checkpoint_seconds"]
         max_seconds = config["max_simulated_seconds"]
@@ -31,10 +34,12 @@ def main():
 
     if device not in ("cpu", "cuda"):
         parser.error("training.toml: device must be cpu or cuda")
+    if viz not in ("none", "newton_gl"):
+        parser.error("training.toml: viz must be none or newton_gl")
     if type(num_envs) is not int or num_envs < 1:
         parser.error("The number of rover worlds must be a positive integer.")
     if device == "cpu" and num_envs != 1:
-        parser.error('CPU mode supports one rover. Set device = "cuda" in training.toml for multiple worlds.')
+        parser.error('CPU mode supports one rover. Use --device cuda or set device = "cuda" in training.toml.')
     if type(seed) is not int or not 0 <= seed < 2**31:
         parser.error("training.toml: seed must be an integer from 0 through 2147483647")
     if type(checkpoint_seconds) is not int or checkpoint_seconds < 1:
@@ -76,6 +81,7 @@ def main():
         run_training(
             device, args.model, num_envs=num_envs, seed=seed, max_steps=max_seconds * PHYSICS_HZ,
             checkpoint_steps=checkpoint_seconds * PHYSICS_HZ, checkpoint=checkpoint, folder=folder, report=report,
+            viz=viz,
         )
 
 

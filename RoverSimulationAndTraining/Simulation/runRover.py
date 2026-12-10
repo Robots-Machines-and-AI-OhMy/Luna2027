@@ -123,7 +123,7 @@ def refresh_camera(sim, scene):
     scene["camera"].update(ACTION_SECONDS, force_recompute=True)
 
 
-def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps, checkpoint, folder, report):
+def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps, checkpoint, folder, report, viz="none"):
     import torch
     from AIControllers.checkpoints import save_checkpoint
     from AIControllers.MLPController import ROLLOUT_ACTIONS, RoverController
@@ -151,7 +151,7 @@ def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps
             # Default evaluation seeds are in the lower half of the 32-bit seed space.
             layout_seed = 2**31 + (seed + arena) % 2**31
             arena += 1
-            with open_arena(device, layout_seed, num_envs=num_envs) as (sim, scene, obstacles, hazards):
+            with open_arena(device, layout_seed, num_envs=num_envs, viz=viz) as (sim, scene, obstacles, hazards):
                 if controller is None:
                     controller = RoverController(scene, backend, training=True, checkpoint=checkpoint)
                     checkpoint = None
@@ -175,7 +175,10 @@ def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps
 
                 interrupted = True
                 with suppress(KeyboardInterrupt):
-                    steps = drive(sim, scene, controller, max_steps=arena_limit, after_action=after_action)
+                    steps = drive(
+                        sim, scene, controller, max_steps=arena_limit, after_action=after_action,
+                        realtime=viz == "newton_gl",
+                    )
                     interrupted = False
                 optimize()
                 if interrupted or steps < arena_limit or not sim.is_running():

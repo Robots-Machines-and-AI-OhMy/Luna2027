@@ -1,6 +1,7 @@
 # Use the same settings when training the two models for comparison.
 device = "cpu"
 num_envs = 1
+viz = "none"
 seed = 42
 checkpoint_seconds = 3600
 # Zero runs until Ctrl+C. This is the additional time to train when resuming.
