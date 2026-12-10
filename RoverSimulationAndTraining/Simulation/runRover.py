@@ -123,7 +123,7 @@ def refresh_camera(sim, scene):
     scene["camera"].update(ACTION_SECONDS, force_recompute=True)
 
 
-def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps, checkpoint, folder, report, viz="none"):
+def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_updates, checkpoint, folder, report, viz="none"):
     import torch
     from AIControllers.checkpoints import save_checkpoint
     from AIControllers.MLPController import ROLLOUT_ACTIONS, RoverController
@@ -163,15 +163,14 @@ def run_training(device, backend, *, num_envs, seed, max_steps, checkpoint_steps
                     summary = controller.finish_rollout(camera)
                     if summary is not None:
                         report(controller.updates, arena, physics_steps, summary)
+                        if controller.updates % checkpoint_updates == 0:
+                            save()
 
                 def after_action(steps):
                     nonlocal physics_steps
                     physics_steps = arena_start + steps
-                    checkpoint_due = physics_steps % checkpoint_steps == 0
-                    if len(controller.rollout) >= ROLLOUT_ACTIONS or checkpoint_due or steps == arena_limit:
+                    if len(controller.rollout) >= ROLLOUT_ACTIONS or steps == arena_limit:
                         optimize()
-                    if checkpoint_due:
-                        save()
 
                 interrupted = True
                 with suppress(KeyboardInterrupt):

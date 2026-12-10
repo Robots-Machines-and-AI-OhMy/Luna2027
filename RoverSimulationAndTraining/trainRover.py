@@ -25,7 +25,7 @@ def main():
         num_envs = args.num_envs if args.num_envs is not None else config["num_envs"]
         viz = args.viz or config.get("viz", "none")
         seed = config["seed"]
-        checkpoint_seconds = config["checkpoint_seconds"]
+        checkpoint_updates = config.get("checkpoint_updates", 10)
         max_seconds = config["max_simulated_seconds"]
         output = config_path.parent / config["output_dir"]
         resume = config_path.parent / config["resume"] if config["resume"] else None
@@ -42,8 +42,8 @@ def main():
         parser.error('CPU mode supports one rover. Use --device cuda or set device = "cuda" in training.toml.')
     if type(seed) is not int or not 0 <= seed < 2**31:
         parser.error("training.toml: seed must be an integer from 0 through 2147483647")
-    if type(checkpoint_seconds) is not int or checkpoint_seconds < 1:
-        parser.error("training.toml: checkpoint_seconds must be a positive integer")
+    if type(checkpoint_updates) is not int or checkpoint_updates < 1:
+        parser.error("training.toml: checkpoint_updates must be a positive integer")
     if type(max_seconds) is not int or max_seconds < 0:
         parser.error("training.toml: max_simulated_seconds must be a nonnegative integer")
     if resume is not None and not resume.is_file():
@@ -80,7 +80,7 @@ def main():
 
         run_training(
             device, args.model, num_envs=num_envs, seed=seed, max_steps=max_seconds * PHYSICS_HZ,
-            checkpoint_steps=checkpoint_seconds * PHYSICS_HZ, checkpoint=checkpoint, folder=folder, report=report,
+            checkpoint_updates=checkpoint_updates, checkpoint=checkpoint, folder=folder, report=report,
             viz=viz,
         )
 

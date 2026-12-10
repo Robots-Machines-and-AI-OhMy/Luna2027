@@ -42,9 +42,9 @@ for uninterrupted training across arenas.
 Checkpoints are saved as `checkpoints/mlp/mlp<number>.pt` or
 `checkpoints/gru/gru<number>.pt`, using the PPO update count as the number.
 Saving the same update replaces its checkpoint, and each training run starts
-a new `training.csv` in the model's directory. Both models save every 3,600
-simulated seconds by default and again on a clean stop or Ctrl+C. Multiple
-rovers share the same simulated clock. To resume, set `resume` in
+a new `training.csv` in the model's directory. Both models save every 10 PPO
+updates by default (`checkpoint_updates`) and again on a clean stop or
+Ctrl+C. To resume, set `resume` in
 `training.toml` to the checkpoint path and select its model. A resumed run
 starts a fresh arena and restores the saved weights, optimizer, simulated
 clock, and update count. The loader also supports local-map MLP checkpoints
