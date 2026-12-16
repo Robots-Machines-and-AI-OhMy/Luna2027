@@ -12,7 +12,7 @@
 )
 
 def Xform "rover" (
-    prepend references = @./payloads/base.usda@
+    prepend references = @./payloads/RoverBase.usda@
     variants = {
         string Physics = "physics"
     }
@@ -21,7 +21,7 @@ def Xform "rover" (
 {
     variantSet "Physics" = {
         "mujoco" (
-            prepend payload = @./payloads/Physics/mujoco.usda@
+            prepend payload = @./payloads/Physics/MujocoPhysics.usda@
         ) {
 
         }
@@ -29,12 +29,12 @@ def Xform "rover" (
 
         }
         "physics" (
-            prepend payload = @./payloads/Physics/physics.usda@
+            prepend payload = @./payloads/Physics/CommonPhysics.usda@
         ) {
 
         }
         "physx" (
-            prepend payload = @./payloads/Physics/physx.usda@
+            prepend payload = @./payloads/Physics/PhysxPhysics.usda@
         ) {
 
         }

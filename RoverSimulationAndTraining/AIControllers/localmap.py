@@ -1,17 +1,9 @@
-"""Per-rover local obstacle maps built from each rover's own depth camera.
-
-Every rover keeps its own top-down grid. Each decision, the depth pixels of that rover's camera are projected into
-3D with the camera's pose and intrinsics and dropped into the grid: seen ground, points raised above the ground
-(boulders), and points sunk below it (craters). Nothing is shared between rovers, and a rover's grid starts empty
-whenever it spawns, so it only ever knows what its own camera has seen since then. The policy receives a window of
-the grid turned to the rover's heading, so obstacles that have left the camera's view (beside the body, or under
-the front wheels, below the camera's lowest ray) are still known.
-
-The grid is kept in arena coordinates because the rover's pose comes from localization (the AprilTag or SLAM
-pose on the real robot); the policy only ever sees the rover-centred window.
-"""
+"""Rover-centered obstacle maps and inputs shared by the MLP and transformer."""
 
 import torch
+
+from Simulation.RoverSimulation import CAMERA_IMAGE_SIZE
+
 
 MAP_CELL = 0.05            # meters per cell
 MAP_HALF_EXTENT = 8.5      # the stored grid covers +-this many meters around the arena centre
@@ -50,7 +42,11 @@ class LocalMaps:
             return
         numRovers, height, width = depth.shape
         if self.pixels is None:
-            v, u = torch.meshgrid(torch.arange(height, device=depth.device), torch.arange(width, device=depth.device), indexing="ij")
+            v, u = torch.meshgrid(
+                torch.arange(height, device=depth.device),
+                torch.arange(width, device=depth.device),
+                indexing="ij",
+            )
             # Rays leave through pixel centers, half a pixel in from each index.
             self.pixels = (u.reshape(-1) + 0.5, v.reshape(-1) + 0.5)
         u, v = self.pixels
@@ -69,7 +65,11 @@ class LocalMaps:
         rover = torch.arange(numRovers, device=depth.device)[:, None].expand_as(ix)
         flat = (rover * _CELLS + iy) * _CELLS + ix
         z = points[..., 2]
-        for channel, mask in enumerate((valid, valid & (z > HEIGHT_THRESHOLD), valid & (z < -HEIGHT_THRESHOLD))):
+        for channel, mask in enumerate((
+            valid,
+            valid & (z > HEIGHT_THRESHOLD),
+            valid & (z < -HEIGHT_THRESHOLD),
+        )):
             self.grid[channel].view(-1)[flat[mask]] = 255
 
     def window(self, position, heading, origins):
@@ -80,5 +80,48 @@ class LocalMaps:
         # grid_sample's normalized coordinates: -1..1 across the stored grid (x along width, y along height).
         sample = torch.stack((x, y), dim=-1) / MAP_HALF_EXTENT
         grid = self.grid.permute(1, 0, 2, 3).float()
-        window = torch.nn.functional.grid_sample(grid, sample, mode="nearest", padding_mode="zeros", align_corners=False)
+        window = torch.nn.functional.grid_sample(
+            grid, sample, mode="nearest", padding_mode="zeros", align_corners=False,
+        )
         return window.to(torch.uint8)
+
+
+NAVIGATION_FEATURES = 6
+
+
+class MapObservations:
+    def __init__(self, origins):
+        self.origins = origins[:, :2]
+        self.maps = LocalMaps(len(origins), origins.device)
+        self.frame_angle = origins.new_zeros(len(origins))
+        self.frame_offset = origins.new_zeros((len(origins), 2))
+
+    def reset(self, ids, generator=None):
+        self.maps.clear(ids)
+        self.frame_angle[ids] = self.frame_angle[ids].uniform_(-torch.pi, torch.pi, generator=generator)
+        self.frame_offset[ids] = self.frame_offset[ids].uniform_(-5, 5, generator=generator)
+
+    def observe(self, robot, camera, goals, active):
+        rgb = camera.data.output["rgb"].torch.permute(0, 3, 1, 2)
+        depth = camera.data.output["distance_to_image_plane"].torch.permute(0, 3, 1, 2)
+        valid = torch.isfinite(depth) & (depth >= 0.3) & (depth <= 20.0)
+        nearness = 1 - (depth.clamp(0.3, 5.0) - 0.3) / (5.0 - 0.3)
+        encoded = torch.where(valid, (1 + 254 * nearness) / 255, 0.0)
+        rgb = nn.functional.adaptive_avg_pool2d(rgb.float(), CAMERA_IMAGE_SIZE).round().to(torch.uint8)
+        encoded = nn.functional.adaptive_max_pool2d(encoded, CAMERA_IMAGE_SIZE).half()
+
+        position = robot.data.root_pos_w.torch[:, :2]
+        yaw = robot.data.heading_w.torch
+        self.maps.integrate(camera, torch.where(valid, depth, 0.0)[:, 0], self.origins, active)
+        local_map = self.maps.window(position, yaw, self.origins)
+        dx, dy = (goals - position).unbind(dim=1)
+        goal = torch.stack((dx * yaw.cos() + dy * yaw.sin(), -dx * yaw.sin() + dy * yaw.cos()), dim=1)
+        x, y = position.unbind(dim=1)
+        cos_frame, sin_frame = self.frame_angle.cos(), self.frame_angle.sin()
+        map_position = torch.stack((x * cos_frame - y * sin_frame, x * sin_frame + y * cos_frame), dim=1)
+        map_position += self.frame_offset
+        distance = torch.linalg.vector_norm(goal, dim=1, keepdim=True)
+        navigation = torch.cat((
+            map_position * 0.1, goal / distance.clamp_min(1e-3), distance * 0.2, distance.clamp(max=1.0),
+        ), dim=1)
+        return rgb, encoded, local_map, navigation

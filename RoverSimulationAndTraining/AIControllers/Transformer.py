@@ -3,35 +3,33 @@
 import torch
 from torch import nn
 
-from .localmap import MAP_CHANNELS, MAP_WINDOW
-from .map_policy import NAVIGATION_FEATURES
-from .policy import CAMERA_IMAGE_SIZE
+from Simulation.RoverSimulation import CAMERA_IMAGE_SIZE
+from .LocalMap import MAP_CHANNELS, MAP_WINDOW, NAVIGATION_FEATURES
 
 
 TOKEN_FEATURES = 192
-FEEDFORWARD_FEATURES = 424
-ATTENTION_HEADS = 4
-TRANSFORMER_LAYERS = 2
 # The larger MLP learning rate can push transformer updates past PPO's KL limit.
 LEARNING_RATE = 1e-4
-
-
-def patch_stem(channels):
-    return nn.Sequential(
-        nn.Conv2d(channels, 32, kernel_size=3, stride=2, padding=1),
-        nn.GELU(),
-        nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-        nn.GELU(),
-        nn.Conv2d(64, TOKEN_FEATURES, kernel_size=3, stride=2, padding=1),
-    )
 
 
 class ObservationTransformer(nn.Module):
     def __init__(self):
         super().__init__()
-        self.stem = patch_stem(4)
+        self.stem = nn.Sequential(
+            nn.Conv2d(4, 32, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(64, TOKEN_FEATURES, kernel_size=3, stride=2, padding=1),
+        )
         self.patchNorm = nn.LayerNorm(TOKEN_FEATURES)
-        self.mapStem = patch_stem(MAP_CHANNELS)
+        self.mapStem = nn.Sequential(
+            nn.Conv2d(MAP_CHANNELS, 32, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.GELU(),
+            nn.Conv2d(64, TOKEN_FEATURES, kernel_size=3, stride=2, padding=1),
+        )
         self.mapNorm = nn.LayerNorm(TOKEN_FEATURES)
         self.navigation = nn.Linear(NAVIGATION_FEATURES, TOKEN_FEATURES)
         self.navigationNorm = nn.LayerNorm(TOKEN_FEATURES)
@@ -42,14 +40,14 @@ class ObservationTransformer(nn.Module):
         self.position = nn.Parameter(torch.empty(1, 1 + image_tokens + map_tokens, TOKEN_FEATURES))
         nn.init.trunc_normal_(self.position, std=0.02)
         layer = nn.TransformerEncoderLayer(
-            TOKEN_FEATURES, ATTENTION_HEADS, dim_feedforward=FEEDFORWARD_FEATURES, dropout=0.0,
+            TOKEN_FEATURES, nhead=4, dim_feedforward=424, dropout=0.0,
             activation="gelu", batch_first=True, norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(layer, TRANSFORMER_LAYERS, enable_nested_tensor=False)
+        self.transformer = nn.TransformerEncoder(layer, num_layers=2, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(TOKEN_FEATURES)
 
     def forward(self, image, local_map, navigation):
-        # Mixed precision limits activation memory during CUDA PPO updates.
+        # Keep CUDA activations smaller during PPO updates.
         with torch.autocast(image.device.type, dtype=torch.bfloat16, enabled=image.is_cuda):
             patches = self.patchNorm(self.stem(2 * image - 1).flatten(2).transpose(1, 2))
             map_cells = self.mapNorm(self.mapStem(2 * local_map - 1).flatten(2).transpose(1, 2))
@@ -63,9 +61,17 @@ class TransformerPolicy(nn.Module):
     def __init__(self):
         super().__init__()
         self.camera_encoder = ObservationTransformer()
-        self.actor = nn.Sequential(nn.Linear(TOKEN_FEATURES, 64), nn.ReLU(), nn.Linear(64, 2))
+        self.actor = nn.Sequential(
+            nn.Linear(TOKEN_FEATURES, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2),
+        )
         self.value_camera_encoder = ObservationTransformer()
-        self.critic = nn.Sequential(nn.Linear(TOKEN_FEATURES, 64), nn.Tanh(), nn.Linear(64, 1))
+        self.critic = nn.Sequential(
+            nn.Linear(TOKEN_FEATURES, 64),
+            nn.Tanh(),
+            nn.Linear(64, 1),
+        )
         self.log_std = nn.Parameter(torch.full((2,), -0.693147))
 
     def forward(self, observation):
@@ -74,7 +80,10 @@ class TransformerPolicy(nn.Module):
         local_map = local_map.float() / 255
         actor = self.camera_encoder(image, local_map, navigation)
         critic = self.value_camera_encoder(image, local_map, navigation)
-        return torch.distributions.Normal(self.actor(actor), self.log_std.exp()), self.critic(critic).squeeze(-1)
+        return (
+            torch.distributions.Normal(self.actor(actor), self.log_std.exp()),
+            self.critic(critic).squeeze(-1),
+        )
 
     def actor_parameters(self):
         return [*self.camera_encoder.parameters(), *self.actor.parameters(), self.log_std]

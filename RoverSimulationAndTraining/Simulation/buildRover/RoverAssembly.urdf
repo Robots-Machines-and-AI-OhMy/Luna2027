@@ -16,48 +16,48 @@
     </inertial>
     <visual name="chassis">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/base_link_chassis.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/Chassis.obj"/></geometry>
       <material name="chassis"/>
     </visual>
     <visual name="hopper_auger">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/base_link_hopper_auger.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/HopperAuger.obj"/></geometry>
       <material name="hopper_auger"/>
     </visual>
     <visual name="mining">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/base_link_mining.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/Mining.obj"/></geometry>
       <material name="mining"/>
     </visual>
     <visual name="drivetrain">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/base_link_drivetrain.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/Drivetrain.obj"/></geometry>
       <material name="drivetrain"/>
     </visual>
     <visual name="electronics">
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/base_link_electronics.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/Electronics.obj"/></geometry>
       <material name="electronics"/>
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/collision/base_chassis_hull.obj"/></geometry>
+      <geometry><mesh filename="meshes/collision/ChassisHull.obj"/></geometry>
     </collision>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/collision/base_hopper_auger_hull.obj"/></geometry>
+      <geometry><mesh filename="meshes/collision/HopperAugerHull.obj"/></geometry>
     </collision>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/collision/base_mining_hull.obj"/></geometry>
+      <geometry><mesh filename="meshes/collision/MiningHull.obj"/></geometry>
     </collision>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/collision/base_drivetrain_hull.obj"/></geometry>
+      <geometry><mesh filename="meshes/collision/DrivetrainHull.obj"/></geometry>
     </collision>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/collision/base_electronics_hull.obj"/></geometry>
+      <geometry><mesh filename="meshes/collision/ElectronicsHull.obj"/></geometry>
     </collision>
   </link>
   <link name="wheel_front_left">
@@ -68,7 +68,7 @@
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/wheel_front_left.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/FrontLeftWheel.obj"/></geometry>
       <material name="wheel"/>
     </visual>
     <collision>
@@ -92,7 +92,7 @@
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/wheel_front_right.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/FrontRightWheel.obj"/></geometry>
       <material name="wheel"/>
     </visual>
     <collision>
@@ -116,7 +116,7 @@
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/wheel_rear_left.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/RearLeftWheel.obj"/></geometry>
       <material name="wheel"/>
     </visual>
     <collision>
@@ -140,7 +140,7 @@
     </inertial>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry><mesh filename="meshes/visual/wheel_rear_right.obj"/></geometry>
+      <geometry><mesh filename="meshes/visual/RearRightWheel.obj"/></geometry>
       <material name="wheel"/>
     </visual>
     <collision>

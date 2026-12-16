@@ -11,7 +11,7 @@
     metersPerUnit = 1
     startTimeCode = 0
     subLayers = [
-        @./robot.usda@
+        @./RoverAssembly.usda@
     ]
     upAxis = "Z"
 )
@@ -33,14 +33,14 @@ def Xform "rover" (
     {
         def Material "blue" (
             instanceable = true
-            prepend references = @./materials.usda@</Materials/blue>
+            prepend references = @./RoverMaterials.usda@</Materials/blue>
         )
         {
         }
 
         def Material "black" (
             instanceable = true
-            prepend references = @./materials.usda@</Materials/black>
+            prepend references = @./RoverMaterials.usda@</Materials/black>
         )
         {
         }

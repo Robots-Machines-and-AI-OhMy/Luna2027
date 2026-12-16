@@ -9,7 +9,7 @@
     metersPerUnit = 1
     startTimeCode = 0
     subLayers = [
-        @./physics.usda@
+        @./CommonPhysics.usda@
     ]
     upAxis = "Z"
 )

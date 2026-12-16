@@ -20,7 +20,10 @@ def main():
     isaaclab = Path(find_spec("isaaclab").origin).parent
     experience = isaaclab / "apps" / "isaaclab.python.kit"
     if not experience.is_file():
-        url = "https://raw.githubusercontent.com/isaac-sim/IsaacLab/90a16f06685dbf7948262eafa628c470b4cdc78c/apps/isaaclab.python.kit"
+        url = (
+            "https://raw.githubusercontent.com/isaac-sim/IsaacLab/"
+            "90a16f06685dbf7948262eafa628c470b4cdc78c/apps/isaaclab.python.kit"
+        )
         experience.parent.mkdir(exist_ok=True)
         with urlopen(url, timeout=60) as response:
             experience.write_bytes(response.read())
@@ -41,7 +44,7 @@ def main():
             subprocess.run(["tar", "-xf", str(archive), "-C", str(mesa)], check=True)
         if not (mesa / "x64" / "opengl32.dll").is_file():
             raise SystemExit("Software OpenGL installation failed.")
-    print("Ready. Run uv run trainRover.py --model mlp (also accepts gru and transformer).")
+    print("Ready. Run uv run TrainRoverPolicy.py --model mlp (also accepts gru and transformer).")
 
 
 if __name__ == "__main__":
