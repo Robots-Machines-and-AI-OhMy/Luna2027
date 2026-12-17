@@ -1,4 +1,7 @@
-"""Set up the rover, camera, lights, and arena in Isaac Lab."""
+"""
+Primary Author: Johnny Caulder
+"""
+
 
 import math
 from pathlib import Path

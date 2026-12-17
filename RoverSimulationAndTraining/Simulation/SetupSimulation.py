@@ -1,4 +1,7 @@
-"""Install Isaac Lab's runtime files and optionally the CPU viewer."""
+"""
+This file is the setup script largely generated though AI assistance after we each already had working simulation setups.
+The purpose of this file is just ot add an easy entrypoint to this package for new users.
+"""
 
 import argparse
 import hashlib

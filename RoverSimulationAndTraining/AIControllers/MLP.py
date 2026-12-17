@@ -1,4 +1,6 @@
-"""MLP policy for camera, local map, and navigation inputs."""
+"""
+Primary Author: Jason Dexter
+"""
 
 import torch
 from torch import nn

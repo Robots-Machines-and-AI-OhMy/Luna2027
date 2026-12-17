@@ -1,4 +1,6 @@
-"""Transformer actor and critic using local-map observations."""
+"""
+Primary Author: Jason Dexter
+"""
 
 import torch
 from torch import nn

@@ -1,4 +1,6 @@
-"""Build the terrain and rocks for a seeded arena layout."""
+"""
+Primary Author: Johnny Caulder
+"""
 
 import math
 import random

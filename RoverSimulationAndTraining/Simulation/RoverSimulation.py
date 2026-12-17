@@ -1,4 +1,6 @@
-"""Run the simulator for training, evaluation, or viewing a checkpoint."""
+"""
+Primary Author: Johnny Caulder, Jason Dexter
+"""
 
 import ctypes
 import os

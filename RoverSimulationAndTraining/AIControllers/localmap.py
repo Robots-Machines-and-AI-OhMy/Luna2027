@@ -1,6 +1,7 @@
 """Rover-centered obstacle maps and inputs shared by the MLP and transformer."""
 
 import torch
+import torch.nn as nn
 
 from Simulation.RoverSimulation import CAMERA_IMAGE_SIZE
 

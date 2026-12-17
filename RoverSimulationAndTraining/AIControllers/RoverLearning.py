@@ -1,5 +1,6 @@
-"""PPO updates and model checkpoints."""
-
+"""
+Primary Author: Jason Dexter
+"""
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 

@@ -1,5 +1,3 @@
-"""Run the selected policy and collect rewards and training rollouts."""
-
 import torch
 
 from Simulation.ArenaAssets import goal_candidates, reset_rovers, sample_goals
