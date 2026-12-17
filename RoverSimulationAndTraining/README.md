@@ -1,5 +1,7 @@
 # Rover simulation and training
 
+Note: We do not suggest running this unless necessary, it requires something like 80 packages and 10gb of downloads because of Nvidia's IsaacLab software. This package is also extremely intensive, and the use of a Nvidia GPU is strongly recommended.
+
 Run these commands to set up the package:
 ## Setup
 

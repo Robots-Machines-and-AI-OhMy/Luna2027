@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from Simulation.RoverSimulation import CAMERA_IMAGE_SIZE
-from .LocalMap import MAP_CHANNELS, MAP_WINDOW, NAVIGATION_FEATURES
+from .localmap import MAP_CHANNELS, MAP_WINDOW, NAVIGATION_FEATURES
 
 
 TOKEN_FEATURES = 192

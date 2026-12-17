@@ -2,7 +2,7 @@ import torch
 
 from Simulation.ArenaAssets import goal_candidates, reset_rovers, sample_goals
 from Simulation.RoverSimulation import ACTION_SECONDS
-from .LocalMap import MapObservations
+from .localmap import MapObservations
 from .MLP import MapPolicy
 from .MLP_GRU import RecurrentPolicy, observe
 from .RoverLearning import FORMAT, EpisodeMetrics, checkpoint_model, train_ppo

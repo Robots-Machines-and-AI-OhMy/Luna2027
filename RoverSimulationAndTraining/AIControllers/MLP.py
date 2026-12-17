@@ -5,7 +5,7 @@ Primary Author: Jason Dexter
 import torch
 from torch import nn
 
-from .LocalMap import MAP_CHANNELS, NAVIGATION_FEATURES
+from .localmap import MAP_CHANNELS, NAVIGATION_FEATURES
 
 
 class MapPolicy(nn.Module):

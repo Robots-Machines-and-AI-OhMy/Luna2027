@@ -1,5 +1,6 @@
-"""Rover-centered obstacle maps and inputs shared by the MLP and transformer."""
-
+"""
+Primary Author: Jason Dexter
+"""
 import torch
 import torch.nn as nn
 

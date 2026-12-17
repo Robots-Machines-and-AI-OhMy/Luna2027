@@ -86,7 +86,8 @@ def watch(args, parser):
     # Recording
     recorder = VideoRecorder(args.record) if args.record else None
     view(args.device, args.checkpoint, recorder=recorder)
-    recorder.close()
+    if recorder:
+        recorder.close()
 
 
 def main():
